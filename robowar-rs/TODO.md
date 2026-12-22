@@ -32,7 +32,7 @@ What already matches the VB reference (only worth keeping as building blocks):
 
 ## P0: Bugs that block everything else
 
-- [ ] **Fix the opcode table in `arena/vm.rs`.** The Rust code invented opcodes that clash with the real RoboWar 5 ones in `S()` / `Inst2MagicNumber()` (`MainWindow.frm` around lines 2902–3480):
+- [x] **Fix the opcode table in `arena/vm.rs`.** The Rust code invented opcodes that clash with the real RoboWar 5 ones in `S()` / `Inst2MagicNumber()` (`MainWindow.frm` around lines 2902–3480):
   - `MOD` is mapped to 20015; it should be **20115**.
   - 20153–20168 are mapped to made-up `Radar/Scan/Targets/Walls/Move/Turn/Shoot/Fire/ShieldUp/ShieldDown/Energy/Damage/GetX/GetY/GetDir/SetDir`. In VB they are `INTON 20153, INTOFF 20154, RTI 20155, SETINT 20156, SETPARAM 20157, (20158 unused), DROPALL 20159, FLUSHINT 20160, MAX 20161, MIN 20162, ARCCOS 20163, ARCSIN 20164`. Delete the invented instructions.
   - Missing entirely: the whole register range **20300–20366** (`A'`–`Z'`, `FIRE'`, `ENERGY'`, `SHIELD'`, `RANGE'`, `AIM'`, `SPEEDX'`/`SPEEDY'`, `DAMAGE'`, `RANDOM'`, `MISSILE'`, `NUKE'`, `COLLISION'`, `CHANNEL'`, `SIGNAL'`, `MOVEX'`/`MOVEY'`, `RADAR'`, `LOOK'`, `SCAN'`, `CHRONON'`, `HELLBORE'`, `DRONE'`, `MINE'`, `LASER'`, `ROBOTS'`, `FRIEND'`, `BULLET'`, `DOPPLER'`, `STUNNER'`, `TOP'`/`BOT'`/`LEFT'`/`RIGHT'`, `WALL'`, `TEAMMATES'`, `PROBE'`, `HISTORY'`, `ID'`, `KILLS'`), plus `insNEAREST` and `insMEGANUKE`.

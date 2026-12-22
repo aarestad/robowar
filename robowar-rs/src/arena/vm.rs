@@ -1,243 +1,331 @@
 use std::collections::HashMap;
 
-use crate::arena::engine::Weapon;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Instruction {
-    Nop,
-    End,
-
-    Plus,
-    Minus,
-    Times,
-    Division,
-    Mod,
-
-    More,
-    Less,
-    Same,
-    NotSame,
-
-    And,
-    Or,
-    Xor,
-    Not,
-
-    Store,
-    Drop,
-    Swap,
-    Roll,
-    Dup,
-
-    Jump,
-    Call,
-    If,
-    Ife,
-    Ifg,
-    Ifeg,
-
-    Recall,
-    VStore,
-    VRecall,
-
-    Sin,
-    Cos,
-    Tan,
-    Arctan,
-    Abs,
-    Sqrt,
-    Chs,
-
-    Distance,
-
-    Beep,
-    Print,
-    Sync,
-    Debug,
-
-    Icon(u8),
-    Sound(u8),
-
-    Radar,
-    Scan,
-    Targets,
-    Walls,
-
-    Move,
-    Turn,
-    Shoot,
+/// A RoboTalk register (operand). In compiled code a register appears as its
+/// "quoted" opcode (e.g. `AIM'` = 20330); `STORE`, `RECALL`, `SETINT`,
+/// `SETPARAM` and `PROBE` take it from the stack.
+///
+/// Opcode numbers follow RoboWar 5 (`original source/MainWindow.frm`, the
+/// `insA`..`insMEGANUKE` constants).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Register {
+    /// User variable A-Z, by letter index (0 = A). X and Y are not
+    /// variables: see [`Register::X`] and [`Register::Y`].
+    Var(u8),
+    X,
+    Y,
     Fire,
-
-    ShieldUp,
-    ShieldDown,
-
     Energy,
+    Shield,
+    Range,
+    Aim,
+    SpeedX,
+    SpeedY,
     Damage,
-
-    GetX,
-    GetY,
-    GetDir,
-    SetDir,
+    Random,
+    Missile,
+    Nuke,
+    Collision,
+    Channel,
+    Signal,
+    MoveX,
+    MoveY,
+    Radar,
+    Look,
+    Scan,
+    Chronon,
+    Hellbore,
+    Drone,
+    Mine,
+    Laser,
+    Robots,
+    Friend,
+    Bullet,
+    Doppler,
+    Stunner,
+    Top,
+    Bot,
+    Left,
+    Right,
+    Wall,
+    Teammates,
+    Probe,
+    History,
+    Id,
+    Kills,
+    Nearest,
+    MegaNuke,
 }
 
-impl Instruction {
+/// Named registers from `FIRE'` (20326) upward, with their opcodes.
+/// 20342 and 20351 are unused in RoboWar 5.
+const NAMED_REGISTERS: [(i16, Register); 41] = [
+    (20326, Register::Fire),
+    (20327, Register::Energy),
+    (20328, Register::Shield),
+    (20329, Register::Range),
+    (20330, Register::Aim),
+    (20331, Register::SpeedX),
+    (20332, Register::SpeedY),
+    (20333, Register::Damage),
+    (20334, Register::Random),
+    (20335, Register::Missile),
+    (20336, Register::Nuke),
+    (20337, Register::Collision),
+    (20338, Register::Channel),
+    (20339, Register::Signal),
+    (20340, Register::MoveX),
+    (20341, Register::MoveY),
+    (20343, Register::Radar),
+    (20344, Register::Look),
+    (20345, Register::Scan),
+    (20346, Register::Chronon),
+    (20347, Register::Hellbore),
+    (20348, Register::Drone),
+    (20349, Register::Mine),
+    (20350, Register::Laser),
+    (20352, Register::Robots),
+    (20353, Register::Friend),
+    (20354, Register::Bullet),
+    (20355, Register::Doppler),
+    (20356, Register::Stunner),
+    (20357, Register::Top),
+    (20358, Register::Bot),
+    (20359, Register::Left),
+    (20360, Register::Right),
+    (20361, Register::Wall),
+    (20362, Register::Teammates),
+    (20363, Register::Probe),
+    (20364, Register::History),
+    (20365, Register::Id),
+    (20366, Register::Kills),
+    (20367, Register::Nearest),
+    (20368, Register::MegaNuke),
+];
+
+const REG_A: i16 = 20300;
+const REG_X: i16 = 20323;
+const REG_Y: i16 = 20324;
+const REG_Z: i16 = 20325;
+
+impl Register {
     pub fn from_magic(magic: i16) -> Option<Self> {
         match magic {
-            20111 => Some(Instruction::Nop),
-            20110 => Some(Instruction::End),
-
-            20000 => Some(Instruction::Plus),
-            20001 => Some(Instruction::Minus),
-            20002 => Some(Instruction::Times),
-            20003 => Some(Instruction::Division),
-            20015 => Some(Instruction::Mod),
-
-            20004 => Some(Instruction::More),
-            20005 => Some(Instruction::Less),
-            20006 => Some(Instruction::Same),
-            20007 => Some(Instruction::NotSame),
-
-            20112 => Some(Instruction::And),
-            20113 => Some(Instruction::Or),
-            20114 => Some(Instruction::Xor),
-            20118 => Some(Instruction::Not),
-
-            20100 => Some(Instruction::Store),
-            20101 => Some(Instruction::Drop),
-            20102 => Some(Instruction::Swap),
-            20103 => Some(Instruction::Roll),
-            20106 => Some(Instruction::Dup),
-
-            20104 => Some(Instruction::Jump),
-            20105 => Some(Instruction::Call),
-            20107 => Some(Instruction::If),
-            20108 => Some(Instruction::Ife),
-            20140 => Some(Instruction::Ifg),
-            20141 => Some(Instruction::Ifeg),
-
-            20109 => Some(Instruction::Recall),
-            20137 => Some(Instruction::VStore),
-            20138 => Some(Instruction::VRecall),
-
-            20121 => Some(Instruction::Sin),
-            20122 => Some(Instruction::Cos),
-            20123 => Some(Instruction::Tan),
-            20119 => Some(Instruction::Arctan),
-            20120 => Some(Instruction::Abs),
-            20124 => Some(Instruction::Sqrt),
-            20117 => Some(Instruction::Chs),
-
-            20139 => Some(Instruction::Distance),
-
-            20116 => Some(Instruction::Beep),
-            20135 => Some(Instruction::Print),
-            20136 => Some(Instruction::Sync),
-            20142 => Some(Instruction::Debug),
-
-            20125..=20134 => Some(Instruction::Icon((magic - 20125) as u8)),
-            20143..=20152 => Some(Instruction::Sound((magic - 20143) as u8)),
-
-            20153 => Some(Instruction::Radar),
-            20154 => Some(Instruction::Scan),
-            20155 => Some(Instruction::Targets),
-            20156 => Some(Instruction::Walls),
-
-            20157 => Some(Instruction::Move),
-            20158 => Some(Instruction::Turn),
-            20159 => Some(Instruction::Shoot),
-            20160 => Some(Instruction::Fire),
-
-            20161 => Some(Instruction::ShieldUp),
-            20162 => Some(Instruction::ShieldDown),
-
-            20163 => Some(Instruction::Energy),
-            20164 => Some(Instruction::Damage),
-
-            20165 => Some(Instruction::GetX),
-            20166 => Some(Instruction::GetY),
-            20167 => Some(Instruction::GetDir),
-            20168 => Some(Instruction::SetDir),
-
-            _ => None,
+            REG_X => Some(Register::X),
+            REG_Y => Some(Register::Y),
+            REG_A..=REG_Z => Some(Register::Var((magic - REG_A) as u8)),
+            _ => NAMED_REGISTERS
+                .iter()
+                .find(|(m, _)| *m == magic)
+                .map(|(_, r)| *r),
         }
     }
 
     pub fn to_magic(&self) -> i16 {
         match self {
-            Instruction::Nop => 20111,
-            Instruction::End => 20110,
+            Register::X => REG_X,
+            Register::Y => REG_Y,
+            Register::Var(n) => REG_A + *n as i16,
+            named => NAMED_REGISTERS
+                .iter()
+                .find(|(_, r)| r == named)
+                .map(|(m, _)| *m)
+                .expect("every named register has an opcode"),
+        }
+    }
+}
+
+/// A compiled RoboTalk instruction. Opcode numbers follow RoboWar 5
+/// (`original source/MainWindow.frm`, `S()` and the `ins*` constants).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Instruction {
+    Plus,
+    Minus,
+    Times,
+    Division,
+    More,
+    Less,
+    Same,
+    NotSame,
+
+    Store,
+    Drop,
+    Swap,
+    Roll,
+    Jump,
+    Call,
+    Dup,
+    If,
+    Ife,
+    Recall,
+    End,
+    Nop,
+    And,
+    Or,
+    Xor,
+    Mod,
+    Beep,
+    Chs,
+    Not,
+    Arctan,
+    Abs,
+    Sin,
+    Cos,
+    Tan,
+    Sqrt,
+    Icon(u8),
+    Print,
+    Sync,
+    VStore,
+    VRecall,
+    Distance,
+    Ifg,
+    Ifeg,
+    Debug,
+    Sound(u8),
+    IntOn,
+    IntOff,
+    Rti,
+    SetInt,
+    SetParam,
+    DropAll,
+    FlushInt,
+    Max,
+    Min,
+    ArcCos,
+    ArcSin,
+
+    /// A quoted register operand, e.g. `AIM'`.
+    Register(Register),
+}
+
+impl Instruction {
+    pub fn from_magic(magic: i16) -> Option<Self> {
+        let instr = match magic {
+            20000 => Instruction::Plus,
+            20001 => Instruction::Minus,
+            20002 => Instruction::Times,
+            20003 => Instruction::Division,
+            20004 => Instruction::More,
+            20005 => Instruction::Less,
+            20006 => Instruction::Same,
+            20007 => Instruction::NotSame,
+
+            20100 => Instruction::Store,
+            20101 => Instruction::Drop,
+            20102 => Instruction::Swap,
+            20103 => Instruction::Roll,
+            20104 => Instruction::Jump,
+            20105 => Instruction::Call,
+            20106 => Instruction::Dup,
+            20107 => Instruction::If,
+            20108 => Instruction::Ife,
+            20109 => Instruction::Recall,
+            20110 => Instruction::End,
+            20111 => Instruction::Nop,
+            20112 => Instruction::And,
+            20113 => Instruction::Or,
+            20114 => Instruction::Xor,
+            20115 => Instruction::Mod,
+            20116 => Instruction::Beep,
+            20117 => Instruction::Chs,
+            20118 => Instruction::Not,
+            20119 => Instruction::Arctan,
+            20120 => Instruction::Abs,
+            20121 => Instruction::Sin,
+            20122 => Instruction::Cos,
+            20123 => Instruction::Tan,
+            20124 => Instruction::Sqrt,
+            20125..=20134 => Instruction::Icon((magic - 20125) as u8),
+            20135 => Instruction::Print,
+            20136 => Instruction::Sync,
+            20137 => Instruction::VStore,
+            20138 => Instruction::VRecall,
+            20139 => Instruction::Distance,
+            20140 => Instruction::Ifg,
+            20141 => Instruction::Ifeg,
+            20142 => Instruction::Debug,
+            20143..=20152 => Instruction::Sound((magic - 20143) as u8),
+            20153 => Instruction::IntOn,
+            20154 => Instruction::IntOff,
+            20155 => Instruction::Rti,
+            20156 => Instruction::SetInt,
+            20157 => Instruction::SetParam,
+            // 20158 (MRB) is unused in RoboWar 5.
+            20159 => Instruction::DropAll,
+            20160 => Instruction::FlushInt,
+            20161 => Instruction::Max,
+            20162 => Instruction::Min,
+            20163 => Instruction::ArcCos,
+            20164 => Instruction::ArcSin,
+
+            _ => return Register::from_magic(magic).map(Instruction::Register),
+        };
+        Some(instr)
+    }
+
+    pub fn to_magic(&self) -> i16 {
+        match self {
             Instruction::Plus => 20000,
             Instruction::Minus => 20001,
             Instruction::Times => 20002,
             Instruction::Division => 20003,
-            Instruction::Mod => 20015,
             Instruction::More => 20004,
             Instruction::Less => 20005,
             Instruction::Same => 20006,
             Instruction::NotSame => 20007,
-            Instruction::And => 20112,
-            Instruction::Or => 20113,
-            Instruction::Xor => 20114,
-            Instruction::Not => 20118,
             Instruction::Store => 20100,
             Instruction::Drop => 20101,
             Instruction::Swap => 20102,
             Instruction::Roll => 20103,
-            Instruction::Dup => 20106,
             Instruction::Jump => 20104,
             Instruction::Call => 20105,
+            Instruction::Dup => 20106,
             Instruction::If => 20107,
             Instruction::Ife => 20108,
-            Instruction::Ifg => 20140,
-            Instruction::Ifeg => 20141,
             Instruction::Recall => 20109,
-            Instruction::VStore => 20137,
-            Instruction::VRecall => 20138,
+            Instruction::End => 20110,
+            Instruction::Nop => 20111,
+            Instruction::And => 20112,
+            Instruction::Or => 20113,
+            Instruction::Xor => 20114,
+            Instruction::Mod => 20115,
+            Instruction::Beep => 20116,
+            Instruction::Chs => 20117,
+            Instruction::Not => 20118,
+            Instruction::Arctan => 20119,
+            Instruction::Abs => 20120,
             Instruction::Sin => 20121,
             Instruction::Cos => 20122,
             Instruction::Tan => 20123,
-            Instruction::Arctan => 20119,
-            Instruction::Abs => 20120,
             Instruction::Sqrt => 20124,
-            Instruction::Chs => 20117,
-            Instruction::Distance => 20139,
-            Instruction::Beep => 20116,
+            Instruction::Icon(n) => 20125 + *n as i16,
             Instruction::Print => 20135,
             Instruction::Sync => 20136,
+            Instruction::VStore => 20137,
+            Instruction::VRecall => 20138,
+            Instruction::Distance => 20139,
+            Instruction::Ifg => 20140,
+            Instruction::Ifeg => 20141,
             Instruction::Debug => 20142,
-            Instruction::Icon(n) => 20125 + *n as i16,
             Instruction::Sound(n) => 20143 + *n as i16,
-            Instruction::Radar => 20153,
-            Instruction::Scan => 20154,
-            Instruction::Targets => 20155,
-            Instruction::Walls => 20156,
-            Instruction::Move => 20157,
-            Instruction::Turn => 20158,
-            Instruction::Shoot => 20159,
-            Instruction::Fire => 20160,
-            Instruction::ShieldUp => 20161,
-            Instruction::ShieldDown => 20162,
-            Instruction::Energy => 20163,
-            Instruction::Damage => 20164,
-            Instruction::GetX => 20165,
-            Instruction::GetY => 20166,
-            Instruction::GetDir => 20167,
-            Instruction::SetDir => 20168,
+            Instruction::IntOn => 20153,
+            Instruction::IntOff => 20154,
+            Instruction::Rti => 20155,
+            Instruction::SetInt => 20156,
+            Instruction::SetParam => 20157,
+            Instruction::DropAll => 20159,
+            Instruction::FlushInt => 20160,
+            Instruction::Max => 20161,
+            Instruction::Min => 20162,
+            Instruction::ArcCos => 20163,
+            Instruction::ArcSin => 20164,
+            Instruction::Register(r) => r.to_magic(),
         }
     }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct VmAction {
-    pub move_distance: Option<i32>,
-    pub turn_angle: Option<i32>,
-    pub fire_weapon: Option<Weapon>,
-    pub fire_power: Option<i32>,
-    pub shield_up: bool,
-    pub shield_down: bool,
-    pub target_x: Option<i32>,
-    pub target_y: Option<i32>,
-    pub scan_angle: Option<i32>,
     pub print_text: Option<String>,
     pub play_sound: Option<u8>,
     pub set_icon: Option<u8>,
@@ -603,93 +691,23 @@ impl Vm {
                         self.error = Some("Stack underflow".to_string());
                     }
                 }
-                Instruction::Move => {
-                    if let Some(dist) = self.pop() {
-                        self.action.move_distance = Some(dist);
-                        self.push(0);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
+                Instruction::Register(r) => {
+                    // A quoted register is an operand: push its reference
+                    // for STORE / RECALL / SETINT / SETPARAM to consume.
+                    self.push(r.to_magic() as i32);
                 }
-                Instruction::Turn => {
-                    if let Some(angle) = self.pop() {
-                        self.action.turn_angle = Some(angle);
-                        self.push(0);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Shoot => {
-                    if let Some(power) = self.pop() {
-                        self.action.fire_weapon = Some(Weapon::Bullet);
-                        self.action.fire_power = Some(power);
-                        self.push(0);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Fire => {
-                    if let Some(power) = self.pop() {
-                        self.action.fire_weapon = Some(Weapon::Bullet);
-                        self.action.fire_power = Some(power);
-                        self.push(0);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::ShieldUp => {
-                    self.action.shield_up = true;
-                    self.push(0);
-                }
-                Instruction::ShieldDown => {
-                    self.action.shield_down = true;
-                    self.push(0);
-                }
-                Instruction::Energy => {
-                    self.push(100);
-                }
-                Instruction::Damage => {
-                    self.push(0);
-                }
-                Instruction::GetX => {
-                    self.push(150);
-                }
-                Instruction::GetY => {
-                    self.push(150);
-                }
-                Instruction::GetDir => {
-                    self.push(0);
-                }
-                Instruction::SetDir => {
-                    if let Some(_dir) = self.pop() {
-                        self.action.turn_angle = Some(0);
-                    }
-                }
-                Instruction::Radar => {
-                    if let Some(angle) = self.pop() {
-                        self.action.scan_angle = Some(angle);
-                        self.push(0);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Scan => {
-                    if let Some(angle) = self.pop() {
-                        self.action.scan_angle = Some(angle);
-                        self.push(0);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Targets => {
-                    self.push(0);
-                }
-                Instruction::Walls => {
-                    if let Some(_angle) = self.pop() {
-                        self.push(300);
-                    } else {
-                        self.push(300);
-                    }
+                Instruction::IntOn
+                | Instruction::IntOff
+                | Instruction::Rti
+                | Instruction::SetInt
+                | Instruction::SetParam
+                | Instruction::DropAll
+                | Instruction::FlushInt
+                | Instruction::Max
+                | Instruction::Min
+                | Instruction::ArcCos
+                | Instruction::ArcSin => {
+                    self.error = Some(format!("{instr:?} is not implemented yet"));
                 }
                 Instruction::Beep => {
                     self.action.play_sound = Some(0);
@@ -824,6 +842,210 @@ mod tests {
         vm.push(100);
         assert!(vm.error.is_some());
         assert_eq!(vm.stack.len(), 100);
+    }
+
+    /// Every opcode defined in RoboWar 5 (`MainWindow.frm`, `Const ins*`).
+    const VB_OPCODES: &[(&str, i16)] = &[
+        ("PLUS", 20000),
+        ("MINUS", 20001),
+        ("TIMES", 20002),
+        ("DIVISION", 20003),
+        ("MORE", 20004),
+        ("LESS", 20005),
+        ("SAME", 20006),
+        ("NOT_SAME", 20007),
+        ("STORE", 20100),
+        ("DROP", 20101),
+        ("SWAP", 20102),
+        ("ROLL", 20103),
+        ("JUMP", 20104),
+        ("CALL", 20105),
+        ("DUP", 20106),
+        ("IF", 20107),
+        ("IFE", 20108),
+        ("RECALL", 20109),
+        ("END", 20110),
+        ("NOP", 20111),
+        ("AND", 20112),
+        ("OR", 20113),
+        ("XOR", 20114),
+        ("MOD", 20115),
+        ("BEEP", 20116),
+        ("CHS", 20117),
+        ("NOT", 20118),
+        ("ARCTAN", 20119),
+        ("ABS", 20120),
+        ("SIN", 20121),
+        ("COS", 20122),
+        ("TAN", 20123),
+        ("SQRT", 20124),
+        ("PRINT", 20135),
+        ("SYNC", 20136),
+        ("VSTORE", 20137),
+        ("VRECALL", 20138),
+        ("DIST", 20139),
+        ("IFG", 20140),
+        ("IFEG", 20141),
+        ("DEBUG", 20142),
+        ("INTON", 20153),
+        ("INTOFF", 20154),
+        ("RTI", 20155),
+        ("SETINT", 20156),
+        ("SETPARAM", 20157),
+        ("DROPALL", 20159),
+        ("FLUSHINT", 20160),
+        ("MAX", 20161),
+        ("MIN", 20162),
+        ("ARCCOS", 20163),
+        ("ARCSIN", 20164),
+        ("FIRE", 20326),
+        ("ENERGY", 20327),
+        ("SHIELD", 20328),
+        ("RANGE", 20329),
+        ("AIM", 20330),
+        ("SPEEDX", 20331),
+        ("SPEEDY", 20332),
+        ("DAMAGE", 20333),
+        ("RANDOM", 20334),
+        ("MISSILE", 20335),
+        ("NUKE", 20336),
+        ("COLLISION", 20337),
+        ("CHANNEL", 20338),
+        ("SIGNAL", 20339),
+        ("MOVEX", 20340),
+        ("MOVEY", 20341),
+        ("RADAR", 20343),
+        ("LOOK", 20344),
+        ("SCAN", 20345),
+        ("CHRONON", 20346),
+        ("HELLBORE", 20347),
+        ("DRONE", 20348),
+        ("MINE", 20349),
+        ("LASER", 20350),
+        ("ROBOTS", 20352),
+        ("FRIEND", 20353),
+        ("BULLET", 20354),
+        ("DOPPLER", 20355),
+        ("STUNNER", 20356),
+        ("TOP", 20357),
+        ("BOT", 20358),
+        ("LEFT", 20359),
+        ("RIGHT", 20360),
+        ("WALL", 20361),
+        ("TEAMMATES", 20362),
+        ("PROBE", 20363),
+        ("HISTORY", 20364),
+        ("ID", 20365),
+        ("KILLS", 20366),
+        ("NEAREST", 20367),
+        ("MEGANUKE", 20368),
+    ];
+
+    #[test]
+    fn every_vb_opcode_decodes() {
+        for (name, magic) in VB_OPCODES {
+            assert!(
+                Instruction::from_magic(*magic).is_some(),
+                "{name} ({magic})"
+            );
+        }
+        for magic in (20125..=20134).chain(20143..=20152).chain(20300..=20325) {
+            assert!(Instruction::from_magic(magic).is_some(), "{magic}");
+        }
+    }
+
+    #[test]
+    fn opcodes_match_vb_names() {
+        use Instruction as I;
+        use Register as R;
+        let expected = [
+            (20115, I::Mod),
+            (20153, I::IntOn),
+            (20154, I::IntOff),
+            (20155, I::Rti),
+            (20156, I::SetInt),
+            (20157, I::SetParam),
+            (20159, I::DropAll),
+            (20160, I::FlushInt),
+            (20161, I::Max),
+            (20162, I::Min),
+            (20163, I::ArcCos),
+            (20164, I::ArcSin),
+            (20125, I::Icon(0)),
+            (20134, I::Icon(9)),
+            (20143, I::Sound(0)),
+            (20152, I::Sound(9)),
+            (20300, I::Register(R::Var(0))),
+            (20322, I::Register(R::Var(22))),
+            (20323, I::Register(R::X)),
+            (20324, I::Register(R::Y)),
+            (20325, I::Register(R::Var(25))),
+            (20326, I::Register(R::Fire)),
+            (20330, I::Register(R::Aim)),
+            (20343, I::Register(R::Radar)),
+            (20346, I::Register(R::Chronon)),
+            (20364, I::Register(R::History)),
+            (20367, I::Register(R::Nearest)),
+            (20368, I::Register(R::MegaNuke)),
+        ];
+        for (magic, instr) in expected {
+            assert_eq!(Instruction::from_magic(magic), Some(instr), "{magic}");
+        }
+    }
+
+    #[test]
+    fn unused_opcodes_do_not_decode() {
+        // MRB, JOCE and SUSIE are reserved; nothing exists past MEGANUKE.
+        for magic in [20008, 20099, 20158, 20165, 20299, 20342, 20351, 20369] {
+            assert_eq!(Instruction::from_magic(magic), None, "{magic}");
+        }
+    }
+
+    #[test]
+    fn sample_robot_prologue_decodes() {
+        // Start of Dialectix.RWR: DEBUG CHRONON' RECALL 4982 40 RADAR' SETPARAM IFG
+        let code = [20142, 20346, 20109, 20343, 20157, 20140];
+        let decoded: Vec<_> = code.iter().map(|m| Instruction::from_magic(*m)).collect();
+        assert_eq!(
+            decoded,
+            vec![
+                Some(Instruction::Debug),
+                Some(Instruction::Register(Register::Chronon)),
+                Some(Instruction::Recall),
+                Some(Instruction::Register(Register::Radar)),
+                Some(Instruction::SetParam),
+                Some(Instruction::Ifg),
+            ]
+        );
+    }
+
+    #[test]
+    fn register_operand_pushes_its_reference() {
+        let aim = Register::Aim.to_magic();
+        assert_eq!(run(&[aim]).stack, vec![aim as i32]);
+    }
+
+    #[test]
+    fn user_variables_store_and_recall() {
+        // 7 a' STORE  a' RECALL
+        let a = Register::Var(0).to_magic();
+        let vm = run(&[7, a, op(Instruction::Store), a, op(Instruction::Recall)]);
+        assert_eq!(vm.stack, vec![7]);
+    }
+
+    #[test]
+    fn mod_uses_vb_opcode_and_c_sign_rules() {
+        assert_eq!(run(&[10, 3, 20115]).stack, vec![1]);
+        let mut vm = Vm::new();
+        vm.stack = vec![-69, 360];
+        vm.execute_instruction(20115);
+        assert_eq!(vm.stack, vec![-69]);
+    }
+
+    #[test]
+    fn unimplemented_instructions_report_an_error() {
+        let vm = run(&[op(Instruction::IntOn)]);
+        assert_eq!(vm.error.as_deref(), Some("IntOn is not implemented yet"));
     }
 
     #[test]
