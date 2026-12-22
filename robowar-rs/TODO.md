@@ -1,0 +1,195 @@
+# robowar-rs: Remaining Work
+
+This list checks `robowar-rs` against [`../FEATURES.md`](../FEATURES.md), as of 2026-12-22. Section numbers (§) refer to that checklist. File references are relative to `robowar-rs/`.
+
+> I did not build or run the tests for this review (no Rust toolchain was available). Everything here comes from reading the source and checking it against `original source/` and the sample robots in `resources/robots/`.
+
+## Current state
+
+The crate is mostly a **GTK4 UI shell**. It doesn't yet have a working game engine or compiler.
+
+| Area | State |
+|---|---|
+| App shell (GTK4 app, main window, toolbar) | Exists |
+| Tutorial and About windows | Exist and are reachable |
+| `.cfg` → JSON preference converter (`config/mod.rs`, `convert-cfg` CLI) | Exists; byte offsets not verified against `MainWindow.frm` |
+| `.rwr` robot loading (`arena/robot.rs`) | Hardware bytes 0–17 are read correctly; the rest is **broken** (see P0) |
+| RoboTalk VM (`arena/vm.rs`) | Has about a dozen correct primitives; **most opcodes map to the wrong instructions** (see P0) |
+| Battle engine (`arena/engine.rs`) | Skeleton only: VM actions are never applied, robots never move, and `fire_weapon` is never called |
+| Arena rendering | `renderer.rs` holds only constants; the main window shows a "Render support coming soon" label |
+| Drafting Board | Text box only; there is no compiler (numeric tokens are kept and everything else is dropped) |
+| Hardware Store | Spin buttons with an invented point formula; results are thrown away |
+| Debugger, Tournament, Test Tourney, History, Icon, Results, file dialogs | Mock windows that **nothing opens**; none have working logic |
+| Tests | 3 trivial unit tests (default robot, default prefs, one `+`) |
+
+What already matches the VB reference (only worth keeping as building blocks):
+
+- VM: `+ - * /`, `= ! > <`, `SWAP`, `DUP`, `ABS`, `CHS`, `NOP`, and the 100-entry stack cap
+- Opcode numbers for `ICON0–9`, `SND0–9`, `SYNC`, `DEBUG`, `PRINT`, `BEEP`, the `IF*` family, `JUMP`/`CALL`, `STORE`/`RECALL`, `VSTORE`/`VRECALL`, the trig ops, `DIST` and `END` (their *behaviour* is mostly wrong; see below)
+- `RobotHardware` field layout (matches the VB `Type Robot`; the five icon-flag bytes after `Reserved` are never read)
+
+---
+
+## P0: Bugs that block everything else
+
+- [ ] **Fix the opcode table in `arena/vm.rs`.** The Rust code invented opcodes that clash with the real RoboWar 5 ones in `S()` / `Inst2MagicNumber()` (`MainWindow.frm` around lines 2902–3480):
+  - `MOD` is mapped to 20015; it should be **20115**.
+  - 20153–20168 are mapped to made-up `Radar/Scan/Targets/Walls/Move/Turn/Shoot/Fire/ShieldUp/ShieldDown/Energy/Damage/GetX/GetY/GetDir/SetDir`. In VB they are `INTON 20153, INTOFF 20154, RTI 20155, SETINT 20156, SETPARAM 20157, (20158 unused), DROPALL 20159, FLUSHINT 20160, MAX 20161, MIN 20162, ARCCOS 20163, ARCSIN 20164`. Delete the invented instructions.
+  - Missing entirely: the whole register range **20300–20366** (`A'`–`Z'`, `FIRE'`, `ENERGY'`, `SHIELD'`, `RANGE'`, `AIM'`, `SPEEDX'`/`SPEEDY'`, `DAMAGE'`, `RANDOM'`, `MISSILE'`, `NUKE'`, `COLLISION'`, `CHANNEL'`, `SIGNAL'`, `MOVEX'`/`MOVEY'`, `RADAR'`, `LOOK'`, `SCAN'`, `CHRONON'`, `HELLBORE'`, `DRONE'`, `MINE'`, `LASER'`, `ROBOTS'`, `FRIEND'`, `BULLET'`, `DOPPLER'`, `STUNNER'`, `TOP'`/`BOT'`/`LEFT'`/`RIGHT'`, `WALL'`, `TEAMMATES'`, `PROBE'`, `HISTORY'`, `ID'`, `KILLS'`), plus `insNEAREST` and `insMEGANUKE`.
+  - Evidence: `Dialectix.RWR` begins `20142 20346 20109 4982 40 20343 20157 20140`, which is `DEBUG CHRONON' RECALL 4982 40 RADAR' SETPARAM IFG`. The current VM would run 20157 as "Move".
+- [ ] **Push every number literal.** Today only values 0–999 are pushed (`(0..1000).contains(&magic)`). Every value from −19999 to 19999 is a literal (label addresses are 0–4999).
+- [ ] **Fix the off-by-one in jumps.** `execute()` increments `ip` after a jump, so every branch lands one instruction late. VB sets `RobotInstPos = target - 1` before its increment.
+- [ ] **Fix `.rwr` loading (`arena/robot.rs`).**
+  - VB `Get #f, pos` is **1-based**. The machine-code pointer is at byte **111** (VB position 112), not 112. The pointer value is also a 1-based position, so seek to `value - 1`. (Checked with `Dialectix.RWR`: reading byte 112 gives 3221225662; byte 111 gives 48846.)
+  - Offset 116 (`Crec`) holds the **start of the RoboTalk source text**, not a code size. Read instructions until `END` (20110), up to 5000, as `RefreshCode` does at `MainWindow.frm:8469–8476`.
+  - Load the source text (from `Crec`) so robots can be opened in the Drafting Board.
+  - Read the icon-flag bytes (22–26) and the icon block (`iconrec = 72`, `RecIconStart`, `IconZeroExists`).
+  - `save_robot_file` copies the same wrong offsets. Rewrite it to match the VB writer (`MainWindow.frm:9992–9993` and the surrounding code).
+- [ ] **Match file extensions case-insensitively.** All 13 sample robots are `.RWR`, but `load_sample_robots` only accepts `rwr`, so it loads nothing.
+- [ ] **Add a per-chronon instruction budget.** `Arena::step` calls `vm.execute()`, which runs until `END`. Any looping robot (that is, all of them) hangs the UI. Run `processor speed` instructions per chronon (5/10/15/30/50), stopping early on `SYNC`. Keep the VM state between chronons.
+
+## P1: RoboTalk VM, made correct (§1, §3, §4)
+
+### Semantics of the existing ops
+- [ ] Number range ±19999 on every arithmetic result; going out of range is the *Number out of bounds* error (`BuggyNumberOutofBounds`)
+- [ ] `AND`/`OR`/`XOR`/`NOT` must be **logical** (0/1), not bitwise
+- [ ] `ROLL`: `1 2 3 4 5 2 ROLL` → `1 2 5 3 4` (moves the top element down n places; the current code does the opposite)
+- [ ] `CALL`/`IF`/`IFE` push the return address **onto the data stack**. Remove `call_stack`; `RETURN` is the same as `JUMP` (20104)
+- [ ] `IF`: conditional call; `IFE`: if/else call (3 operands); `IFG`: conditional goto on **non-zero** (not `> 0`); `IFEG`: if/else goto (3 operands)
+- [ ] `SIN`/`COS`: `angle hyp` → `hyp*f(angle°)`, truncated; `TAN` clipped to ±19999; `ARCTAN`: `x y` → compass degrees 0–359; add `ARCSIN`/`ARCCOS` (`MainWindow.frm` notes "Fix rounds exactly like Mac RoboWar")
+- [ ] `DIST`: 2 operands (x, y), not 4
+- [ ] `SQRT` of a negative number is an error (`BuggySquare`)
+- [ ] `DROP` on an empty stack is an underflow error
+- [ ] `PRINT` leaves the value on the stack (it currently pops it)
+- [ ] `VSTORE`/`VRECALL`: a 101-entry vector (0–100); out-of-range reads give 0
+- [ ] `SYNC` ends the robot's turn for this chronon
+- [ ] `DEBUG`: breakpoint plus `SYNC`, only while the robot is being debugged
+- [ ] Add `MAX`, `MIN`, `DROPALL`, `NOP`, `BEEP` (a real system beep, not sound 0), `FLUSHINT`, `INTON`, `INTOFF`, `RTI`, `SETINT`, `SETPARAM`
+- [ ] A runtime error kills the robot as **buggy** and records an error message with the robot, chronon and instruction position (`ShowErrorMessage`, `MainWindow.frm:12906`)
+
+### Registers (all of §4)
+- [ ] Replace `variables: HashMap<i32,i32>` with a typed register file. `STORE`/`RECALL` dispatch on the register opcode
+- [ ] Read-only registers raise `BuggyStore` when written to
+- [ ] A–Z user variables
+- [ ] Movement: `SPEEDX`/`SPEEDY` (±20, 2 energy per unit of change), `MOVEX`/`MOVEY` (2 energy per pixel), `X`, `Y`
+- [ ] Turret and sensors: `AIM`, `LOOK`, `SCAN`, `RANGE`, `RADAR` (40° cone), `DOPPLER`, `WALL`, `COLLISION`, `FRIEND`, `NEAREST`
+- [ ] Status: `ENERGY`, `DAMAGE`, `SHIELD` (1 energy per point, refunded when lowered, cap 150), `CHRONON`, `RANDOM` (0–359), `ID`, `KILLS`, `ROBOTS`, `TEAMMATES`
+- [ ] Weapons written through registers: `FIRE`, `BULLET`, `MISSILE`, `NUKE`, `HELLBORE`, `STUNNER`, `MINE`, `LASER`, `DRONE`, `MEGANUKE` (see P2)
+- [ ] Team: `CHANNEL` (1–10, otherwise `BuggyChannel`), `SIGNAL` (per team, per channel)
+- [ ] `PROBE` plus its probe selector (DAMAGE, ENERGY, SHIELD, ID, TEAMMATES, AIM, LOOK, SCAN)
+- [ ] `HISTORY` plus its selector (1–11 engine-written, 12–30 reserved, 31–50 user-writable)
+- [ ] `TOP`/`BOT`/`LEFT`/`RIGHT` (interrupt-only)
+
+### Interrupts (§6)
+- [ ] Interrupt handlers and parameters for COLLISION, WALL, DAMAGE (150), SHIELD (25), TOP (20), BOTTOM (280), LEFT (20), RIGHT (280), RADAR (600), RANGE (600), TEAMMATES (5), ROBOTS (6), SIGNAL (0), CHRONON (0)
+- [ ] Priority queue in that order. RANGE, RADAR and CHRONON are not queued and are skipped if a higher-priority interrupt fires
+- [ ] Entering a handler sets `INTOFF` and pushes the return address; `RTI` pops the next queued interrupt
+- [ ] RANGE and RADAR also fire mid-chronon when AIM, LOOK or SCAN changes
+- [ ] Edge-trigger semantics (wall crossings fire once; COLLISION fires on the 0→1 transition)
+- [ ] `SETINT`/`SETPARAM` on an invalid register raises an error; a handler of −1 disables the interrupt and pulls it from the queue
+
+## P2: Battle engine (§1, §5)
+
+- [ ] Robot state: position, speed, aim, look, scan, energy, damage, shield, stasis, team, kills, alive/death cause. Replace the four-way `Direction` enum with a 0–359 aim angle
+- [ ] Random start placement (`MasterPlace2..6`), up to **6** robots (the main window currently caps at 4)
+- [ ] Each chronon: run interrupts, run VM budgets, apply movement, update projectiles, resolve hits and collisions, apply regeneration and decay, check for the end of the battle
+- [ ] Energy regenerates +2 per chronon up to max; negative energy freezes the robot; optional death below −200 (overloading)
+- [ ] Shield decay: ½ per chronon at or below max shield, 2 per chronon above it; cap 150
+- [ ] Wall contact damage; robot-to-robot collisions do 1 damage per chronon to both (no kill credit)
+- [ ] No firing in a chronon that used MOVEX/MOVEY (toggleable)
+- [ ] Weapon energy is capped at max energy
+- [ ] Weapons: bullets (speed 12; rubber ½×, normal 1×, explosive with a 36 px blast), missiles (speed 5, 2×), TacNukes (radius 50 over 10 chronons, 2×), hellbores (speed = energy, 4–20, zero the target's shields), stunners (speed 14, 1 chronon of stasis per 4 energy), mines (arm after a delay, 2×(energy−5)). Check the exact constants against `Combat()`
+- [ ] VB-only weapons: lasers (`ShotPower = energy \ 5`, hits the ranged robot instantly), drones (track a target, live 100 chronons), MegaNuke
+- [ ] Using a weapon without the matching hardware is an error (`BuggyMissiles` etc.)
+- [ ] Shields absorb damage before it reaches the damage rating
+- [ ] Kill credit and scoring (`KillPoints`, `RewardPoints`; Standard and Mac 4.5.2 scoring)
+- [ ] Death statuses: Dead, Buggy and Overloaded, each with a time
+- [ ] Battle end: last robot or team standing; optional 1500-chronon limit (currently hard-coded at 10000)
+- [ ] Deterministic RNG with a seed (needed for Repeat Battle and for tests)
+- [ ] Debugged robot executes last each chronon (matches the VB behaviour)
+
+## P3: RoboTalk compiler (§2, §10)
+
+- [ ] Tokenizer and assembler: text → `Vec<i16>` opcodes, ending with `END`
+- [ ] Labels: two passes for `name:` definitions and references
+- [ ] Unquoted variable → `VAR'` + `RECALL`
+- [ ] Negative literals; case-insensitive keywords
+- [ ] Aliases: COSINE, SINE, TANGENT, STO, EOR, DEBUGGER, BOTTOM, RETURN (and optionally DUPLICATE, which VB lacks)
+- [ ] Compile errors with the token position, so the editor can highlight it
+- [ ] Count the instructions in a selection
+- [ ] Decompiler for the debugger view (`S()` equivalent), replacing the bogus ASCII `decode_robot_code`
+
+## P4: Arena UI (§8)
+
+- [ ] Draw the arena (300×300, scaled): robots with icons, turret marker (line/dot/none), projectiles, explosions
+- [ ] Animation loop at the chosen speed (Fast, Normal, Slow at 30 cps, Slower at 12, Slowest at 2), plus No Display and Ultra
+- [ ] Roster of 6: New, Load (real file chooser), Duplicate, Close, Save As, Rename, Delete
+- [ ] Each robot's energy and damage, or its death status; score; chronon counter; chronons per second
+- [ ] Battle/Halt button that actually runs the battle (the Start Battle button only changes the label)
+- [ ] Team assignment (None/1/2/3)
+- [ ] Repeat Battle (same seed and placement)
+- [ ] Reset History / Show History
+- [ ] Sound on/off; Auto No Sound
+- [ ] Preference toggles: 1500-chronon limit, Disallow Move and Shoot, Allow < −200 Energy, Deactivate DEBUG; persist them through `config::save_preferences` (currently `#[allow(dead_code)]`)
+- [ ] Drag robots while debugging
+- [ ] Death animation and sounds
+
+## P5: Stations
+
+### Hardware Store (§7)
+- [ ] Replace the free-form spin buttons with the real discrete choices and costs: energy 40/60/100/150 (0–3), damage 30/60/100/150 (0–3), shield 0/25/50/100 (0–3), processor 5/10/15/30/50 (0–4), bullets rubber/normal/explosive (0–2), checkboxes for missiles, TacNukes, hellbores, stunners, mines, lasers, drones and probes. Remove the invented formula in `calculate_points`
+- [ ] Check how `.rwr` encodes each field against `Hardware.frm` (raw value or option index)
+- [ ] Turret shape (line/dot/none)
+- [ ] Running point total plus class label (Little Leaguer, Mortal, Titan, Australian Rules)
+- [ ] Edit the **selected** robot and save the result back (the window currently edits a throwaway `Robot::default()`)
+
+### Drafting Board (§10)
+- [ ] Open the selected robot's source; compile into the robot (P3)
+- [ ] Error highlighting; instruction count and code length display
+- [ ] Undo, Cut, Copy, Paste, Select All, Find, Find Next, Find Instruction (Replace would improve on VB)
+- [ ] Syntax colouring, font settings, auto-compile, print with line numbers
+- [ ] Macros menu (load from `resources/macros/`) and Beginners menu
+
+### Icon Factory (§11)
+- [ ] 10 icon slots (Standard, Shield, Death, Collision, Block, Hit, 6–9) read from and written to `.rwr`
+- [ ] Toggles for the automatic icons
+- [ ] Cut / Copy / Paste / Clear
+- [ ] Optional: a 32×32 pixel editor (the tutorial describes one; VB never had it)
+- [ ] Wire it into the main window
+
+### Recording Studio (§12)
+- [ ] Doesn't exist yet. Needs 10 sound slots (0 Death, 1 Collision, 2 Block, 3 Hit, 4–9 user), WAV loading, play and delete
+- [ ] Engine hooks: SND0–9 and automatic event sounds, played through `rodio` (the `audio` feature is declared but empty, and `rodio` is optional and never used)
+
+## P6: Debugger (§13)
+
+- [ ] Wire `ui/debugger.rs` to the **live** arena (it currently creates its own empty `Arena`, and nothing opens it)
+- [ ] Choose which robot to debug; battle starts paused
+- [ ] Decompiled code with the current instruction, the top of the stack, registers and interrupt state
+- [ ] Step, Chronon, Go (Stop Debugging), Terminate; add Pause and the G/P/C/S keys (VB lacked these)
+- [ ] Break on the `DEBUG` instruction; show the crashing instruction
+- [ ] Repeat and Debug before crash (replay to chronon N)
+
+## P7: History, tournaments, testing (§4 History, §9)
+
+- [ ] History registers 1–11 updated at the end of each battle; 31–50 persist; reset when the roster changes
+- [ ] History window showing each robot's kills, survival points and totals (the current window is a placeholder with invented Wins/Losses/Import/Export)
+- [ ] Tournament runner: duels and group rounds, N times each; classes (Mortal, Titan, Little League, Team, Australian Rules, Custom, Winners' Circle); hardware point limit; Allow Drones/Lasers/Nearest/Move and Shoot/−200 Energy; results file; optional log
+- [ ] Team tournaments
+- [ ] Test Robot harness (one robot against chosen opponents; duels and group rounds; results file)
+- [ ] Tournament Results window with real data and Save to File
+- [ ] Wire the Tournament, Test and Results windows into the main window
+
+## P8: Other
+
+- [ ] Legacy `.RWR` format converter (`Convert`, `Inst2MagicNumber`), if any robots still need it
+- [ ] Verify the `.cfg` byte offsets in `config/mod.rs` against `MainWindow.frm` (the VB `Put` positions are 1-based too)
+- [ ] Remove dead UI scaffolding (`file_dialog.rs` mock windows; use `gtk::FileDialog`)
+- [ ] Passwords: VB never implemented them; decide whether to drop them
+
+## Testing (do alongside P0–P2)
+
+- [ ] VM unit tests for every operator, using the examples in Appendix E (for example `1 2 3 4 5 2 ROLL` → `1 2 5 3 4`, `-5 0 ARCTAN` → 270, `30 100 SIN` → 50, `-69 360 MOD` → −69)
+- [ ] Loader test: load every file in `resources/robots/`, check that each instruction stream ends in `END`, and check that every opcode decodes
+- [ ] Compiler round-trip: compile each sample robot's embedded source and compare the result with its stored machine code
+- [ ] Engine golden tests: with a fixed seed, run the tutorial robots (Appendix H) and the sample robots, and assert on the outcomes
