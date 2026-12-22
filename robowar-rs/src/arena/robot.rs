@@ -345,21 +345,35 @@ pub fn save_robot_file(path: &Path, robot: &Robot) -> std::io::Result<()> {
     std::fs::write(path, robot_to_bytes(robot))
 }
 
+/// Whether `path` names a robot file. RoboWar 5 robots use `.RWR`, but
+/// any capitalisation is accepted.
+pub fn is_robot_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rwr"))
+}
+
+/// Loads every robot file in `robots_dir`, sorted by file name. Files that
+/// fail to parse are skipped.
 pub fn load_sample_robots(robots_dir: &Path) -> Vec<Robot> {
-    let mut robots = Vec::new();
+    let mut paths: Vec<_> = std::fs::read_dir(robots_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_robot_file(path))
+        .collect();
+    paths.sort();
 
-    if let Ok(entries) = std::fs::read_dir(robots_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "rwr") {
-                if let Ok(robot) = read_robot_file(&path) {
-                    robots.push(robot);
-                }
+    paths
+        .iter()
+        .filter_map(|path| match read_robot_file(path) {
+            Ok(robot) => Some(robot),
+            Err(err) => {
+                log::warn!("Skipping {}: {err}", path.display());
+                None
             }
-        }
-    }
-
-    robots
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -497,6 +511,49 @@ mod tests {
         assert!(robot_to_bytes(&robot).ends_with(b"main jump\r\n"));
         robot.source = "main jump\r".to_string();
         assert!(robot_to_bytes(&robot).ends_with(b"main jump\r"));
+    }
+
+    #[test]
+    fn robot_file_extension_is_case_insensitive() {
+        for name in ["a.RWR", "a.rwr", "a.Rwr", "dir/b.rWr"] {
+            assert!(is_robot_file(Path::new(name)), "{name}");
+        }
+        for name in ["a.txt", "a.rwrx", "rwr", "a.RWR.bak"] {
+            assert!(!is_robot_file(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn load_sample_robots_finds_all_bundled_robots() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/robots");
+        let robots = load_sample_robots(&dir);
+        assert_eq!(robots.len(), 13);
+        assert_eq!(robots[0].name, "5 drop 5");
+        assert!(robots.iter().any(|r| r.name == "Dialectix"));
+    }
+
+    #[test]
+    fn load_sample_robots_filters_and_skips_bad_files() {
+        let dir = temp_path("mixed");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = robot_to_bytes(&sample_robot());
+        std::fs::write(dir.join("Upper.RWR"), &bytes).unwrap();
+        std::fs::write(dir.join("lower.rwr"), &bytes).unwrap();
+        std::fs::write(dir.join("notes.txt"), &bytes).unwrap();
+        std::fs::write(dir.join("Broken.RWR"), b"junk").unwrap();
+
+        let names: Vec<_> = load_sample_robots(&dir)
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names, vec!["Upper", "lower"]);
+    }
+
+    #[test]
+    fn load_sample_robots_on_missing_dir_is_empty() {
+        assert!(load_sample_robots(Path::new("/nonexistent/robowar")).is_empty());
     }
 
     #[test]

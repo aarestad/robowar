@@ -45,7 +45,7 @@ What already matches the VB reference (only worth keeping as building blocks):
   - Load the source text (from `Crec`) so robots can be opened in the Drafting Board.
   - Read the icon-flag bytes (22–26) and the icon block (`iconrec = 72`, `RecIconStart`, `IconZeroExists`).
   - `save_robot_file` copies the same wrong offsets. Rewrite it to match the VB writer (`MainWindow.frm:9992–9993` and the surrounding code).
-- [ ] **Match file extensions case-insensitively.** All 13 sample robots are `.RWR`, but `load_sample_robots` only accepts `rwr`, so it loads nothing.
+- [x] **Match file extensions case-insensitively.** All 13 sample robots are `.RWR`, but `load_sample_robots` only accepts `rwr`, so it loads nothing.
 - [ ] **Add a per-chronon instruction budget.** `Arena::step` calls `vm.execute()`, which runs until `END`. Any looping robot (that is, all of them) hangs the UI. Run `processor speed` instructions per chronon (5/10/15/30/50), stopping early on `SYNC`. Keep the VM state between chronons.
 
 ## P1: RoboTalk VM, made correct (§1, §3, §4)

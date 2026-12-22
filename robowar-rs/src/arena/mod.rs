@@ -1,8 +1,8 @@
 pub mod robot;
 
 pub use robot::{
-    Robot, RobotHardware, load_sample_robots, parse_robot, read_robot_file, robot_to_bytes,
-    save_robot_file,
+    Robot, RobotHardware, is_robot_file, load_sample_robots, parse_robot, read_robot_file,
+    robot_to_bytes, save_robot_file,
 };
 
 pub mod vm;
