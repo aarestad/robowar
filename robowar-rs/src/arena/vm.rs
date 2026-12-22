@@ -324,6 +324,11 @@ impl Instruction {
     }
 }
 
+/// Smallest number literal RoboTalk allows.
+pub const MIN_NUMBER: i16 = -19999;
+/// Largest number literal RoboTalk allows. Opcodes start above this, at 20000.
+pub const MAX_NUMBER: i16 = 19999;
+
 #[derive(Debug, Clone, Default)]
 pub struct VmAction {
     pub print_text: Option<String>,
@@ -737,8 +742,10 @@ impl Vm {
                     }
                 }
             }
-        } else if (0..1000).contains(&magic) {
+        } else if (MIN_NUMBER..=MAX_NUMBER).contains(&magic) {
             self.push(magic as i32);
+        } else {
+            self.error = Some(format!("Unknown or illegal instruction {magic}"));
         }
     }
 }
@@ -1046,6 +1053,30 @@ mod tests {
     fn unimplemented_instructions_report_an_error() {
         let vm = run(&[op(Instruction::IntOn)]);
         assert_eq!(vm.error.as_deref(), Some("IntOn is not implemented yet"));
+    }
+
+    #[test]
+    fn number_literals_across_the_full_range_are_pushed() {
+        let vm = run(&[0, 999, 1000, 4982, 19999, -1, -3, -19999]);
+        assert_eq!(vm.stack, vec![0, 999, 1000, 4982, 19999, -1, -3, -19999]);
+        assert!(vm.error.is_none());
+    }
+
+    #[test]
+    fn negative_literals_work_in_arithmetic() {
+        assert_eq!(run(&[-8, 3, op(Instruction::Plus)]).stack, vec![-5]);
+    }
+
+    #[test]
+    fn unknown_opcodes_are_illegal_instructions() {
+        for magic in [-20000, 20158, 20342, 20369, i16::MAX, i16::MIN] {
+            let vm = run(&[magic]);
+            assert_eq!(
+                vm.error,
+                Some(format!("Unknown or illegal instruction {magic}")),
+                "{magic}"
+            );
+        }
     }
 
     #[test]
