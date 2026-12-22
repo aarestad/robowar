@@ -1,5 +1,5 @@
 use super::robot::Robot;
-use super::vm::Vm;
+use super::vm::{Vm, VmError};
 use std::collections::VecDeque;
 
 const ARENA_SIZE: i32 = 300;
@@ -62,6 +62,28 @@ pub struct RobotState {
     /// processor speed: 5, 10, 15, 30 or 50).
     pub processor_speed: u32,
     pub vm: Vm,
+    /// Set when the robot crashed ("buggy" in RoboWar 5).
+    pub bug: Option<BugReport>,
+}
+
+/// A robot's crash: what went wrong, and when. RoboWar 5 shows this in its
+/// "Bug Alert" box (`ShowErrorMessage`) and marks the robot "Buggy - Time: n".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BugReport {
+    /// Index of the robot in the arena.
+    pub robot: usize,
+    pub chronon: i32,
+    pub error: VmError,
+}
+
+impl std::fmt::Display for BugReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}\nInstruction No. {}\nRobot {}, chronon {}",
+            self.error, self.error.ip, self.robot, self.chronon
+        )
+    }
 }
 
 impl RobotState {
@@ -76,6 +98,7 @@ impl RobotState {
             alive: true,
             processor_speed: u32::from(robot.hardware.processor),
             vm: Vm::new(),
+            bug: None,
         }
     }
 }
@@ -125,7 +148,8 @@ impl Arena {
 
         for robot in &mut self.robots {
             robot.vm.reset();
-            robot.vm.code = robot.vm.code.clone();
+            robot.alive = true;
+            robot.bug = None;
         }
     }
 
@@ -142,11 +166,7 @@ impl Arena {
             }
 
             robot.vm.run_chronon(robot.processor_speed);
-
-            if let Some(err) = &robot.vm.error {
-                log::warn!("Robot {} error at chronon {}: {}", idx, self.chronon, err);
-                robot.alive = false;
-            }
+            Self::check_bug(robot, idx, self.chronon);
         }
 
         self.update_shots();
@@ -164,25 +184,26 @@ impl Arena {
                 continue;
             }
 
-            let continued = robot.vm.step_instruction();
-
-            if let Some(err) = &robot.vm.error {
-                log::warn!(
-                    "Robot {} error at instruction {}: {}",
-                    idx,
-                    robot.vm.ip,
-                    err
-                );
-                robot.alive = false;
-            }
-
-            if !continued {
-                robot.vm.running = false;
-            }
+            robot.vm.step_instruction();
+            Self::check_bug(robot, idx, self.chronon);
         }
 
         if self.chronon == 0 {
             self.chronon = 1;
+        }
+    }
+
+    /// Kills a robot whose VM has crashed, and records why.
+    fn check_bug(robot: &mut RobotState, idx: usize, chronon: i32) {
+        if let Some(error) = robot.vm.error {
+            let report = BugReport {
+                robot: idx,
+                chronon,
+                error,
+            };
+            log::warn!("Robot crashed: {report}");
+            robot.bug = Some(report);
+            robot.alive = false;
         }
     }
 
@@ -393,5 +414,19 @@ mod tests {
         assert!(!arena.robots[0].alive);
         assert!(arena.robots[1].alive && arena.robots[2].alive);
         assert!(arena.running);
+
+        let bug = arena.robots[0].bug.as_ref().expect("bug report");
+        assert_eq!(bug.robot, 0);
+        assert_eq!(bug.chronon, 1);
+        assert_eq!(bug.error.ip, 0);
+        assert_eq!(
+            bug.to_string(),
+            "Stack underflow +\nInstruction No. 0\nRobot 0, chronon 1"
+        );
+        assert!(arena.robots[1].bug.is_none());
+
+        // A new battle revives the robot and clears the report.
+        arena.start();
+        assert!(arena.robots[0].alive && arena.robots[0].bug.is_none());
     }
 }

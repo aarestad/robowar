@@ -51,21 +51,22 @@ What already matches the VB reference (only worth keeping as building blocks):
 ## P1: RoboTalk VM, made correct (§1, §3, §4)
 
 ### Semantics of the existing ops
-- [ ] Number range ±19999 on every arithmetic result; going out of range is the *Number out of bounds* error (`BuggyNumberOutofBounds`)
-- [ ] `AND`/`OR`/`XOR`/`NOT` must be **logical** (0/1), not bitwise
-- [ ] `ROLL`: `1 2 3 4 5 2 ROLL` → `1 2 5 3 4` (moves the top element down n places; the current code does the opposite)
-- [ ] `CALL`/`IF`/`IFE` push the return address **onto the data stack**. Remove `call_stack`; `RETURN` is the same as `JUMP` (20104)
-- [ ] `IF`: conditional call; `IFE`: if/else call (3 operands); `IFG`: conditional goto on **non-zero** (not `> 0`); `IFEG`: if/else goto (3 operands)
-- [ ] `SIN`/`COS`: `angle hyp` → `hyp*f(angle°)`, truncated; `TAN` clipped to ±19999; `ARCTAN`: `x y` → compass degrees 0–359; add `ARCSIN`/`ARCCOS` (`MainWindow.frm` notes "Fix rounds exactly like Mac RoboWar")
-- [ ] `DIST`: 2 operands (x, y), not 4
-- [ ] `SQRT` of a negative number is an error (`BuggySquare`)
-- [ ] `DROP` on an empty stack is an underflow error
-- [ ] `PRINT` leaves the value on the stack (it currently pops it)
-- [ ] `VSTORE`/`VRECALL`: a 101-entry vector (0–100); out-of-range reads give 0
+- [x] Number range ±19999 on every arithmetic result; going out of range is the *Number out of bounds* error (`BuggyNumberOutofBounds`). VB checks only `+`, `-` and `*`; the VM matches that
+- [x] `AND`/`OR`/`XOR`/`NOT` must be **logical** (0/1), not bitwise
+- [x] `ROLL`: `1 2 3 4 5 2 ROLL` → `1 2 5 3 4` (moves the top element down n places; the current code does the opposite)
+- [x] `CALL`/`IF`/`IFE` push the return address **onto the data stack**. Remove `call_stack`; `RETURN` is the same as `JUMP` (20104)
+- [x] `IF`: conditional call; `IFE`: if/else call (3 operands); `IFG`: conditional goto on **non-zero** (not `> 0`); `IFEG`: if/else goto (3 operands)
+- [x] `SIN`/`COS`: `angle hyp` → `hyp*f(angle°)`, truncated; `TAN` clipped to ±19999; `ARCTAN`: `x y` → compass degrees 0–359; add `ARCSIN`/`ARCCOS` (`MainWindow.frm` notes "Fix rounds exactly like Mac RoboWar")
+- [x] `DIST`: 2 operands (x, y), not 4
+- [x] `SQRT` of a negative number is an error (`BuggySquare`)
+- [x] `DROP` on an empty stack is an underflow error
+- [x] `PRINT` leaves the value on the stack (it currently pops it)
+- [x] `VSTORE`/`VRECALL`: a 101-entry vector (0–100); out-of-range reads give 0
 - [x] `SYNC` ends the robot's turn for this chronon
-- [ ] `DEBUG`: breakpoint plus `SYNC`, only while the robot is being debugged
-- [ ] Add `MAX`, `MIN`, `DROPALL`, `NOP`, `BEEP` (a real system beep, not sound 0), `FLUSHINT`, `INTON`, `INTOFF`, `RTI`, `SETINT`, `SETPARAM`
-- [ ] A runtime error kills the robot as **buggy** and records an error message with the robot, chronon and instruction position (`ShowErrorMessage`, `MainWindow.frm:12906`)
+- [x] `DEBUG`: breakpoint plus `SYNC`, only while the robot is being debugged
+- [x] Add `MAX`, `MIN`, `DROPALL`, `NOP`, `BEEP` (a real system beep, not sound 0), `FLUSHINT`, `INTON`, `INTOFF`, `RTI`
+- [ ] Add `SETINT` and `SETPARAM` (they need the interrupt table and robot state; see Interrupts below)
+- [x] A runtime error kills the robot as **buggy** and records an error message with the robot, chronon and instruction position (`ShowErrorMessage`, `MainWindow.frm:12906`). Reaching `END` is one of these errors ("End of code reached"), as in VB
 
 ### Registers (all of §4)
 - [ ] Replace `variables: HashMap<i32,i32>` with a typed register file. `STORE`/`RECALL` dispatch on the register opcode

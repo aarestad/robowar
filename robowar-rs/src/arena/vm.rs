@@ -324,33 +324,172 @@ impl Instruction {
     }
 }
 
+impl Register {
+    /// The register's name as RoboWar 5 prints it (`S()`), e.g. `AIM'`.
+    pub fn name(&self) -> String {
+        match self {
+            Register::Var(n) => format!("{}'", (b'A' + n) as char),
+            other => format!("{other:?}'").to_uppercase(),
+        }
+    }
+}
+
+impl Instruction {
+    /// The instruction's name as RoboWar 5 prints it (`S()`), e.g. `+`,
+    /// `IFG` or `AIM'`.
+    pub fn name(&self) -> String {
+        match self {
+            Instruction::Plus => "+".into(),
+            Instruction::Minus => "-".into(),
+            Instruction::Times => "*".into(),
+            Instruction::Division => "/".into(),
+            Instruction::More => ">".into(),
+            Instruction::Less => "<".into(),
+            Instruction::Same => "=".into(),
+            Instruction::NotSame => "!".into(),
+            Instruction::Distance => "DIST".into(),
+            Instruction::Icon(n) => format!("ICON{n}"),
+            Instruction::Sound(n) => format!("SND{n}"),
+            Instruction::Register(r) => r.name(),
+            other => format!("{other:?}").to_uppercase(),
+        }
+    }
+}
+
+/// Name of any opcode or number literal, as RoboWar 5's `S()` gives it.
+pub fn opcode_name(magic: i16) -> String {
+    match Instruction::from_magic(magic) {
+        Some(instr) => instr.name(),
+        None => magic.to_string(),
+    }
+}
+
 /// Smallest number literal RoboTalk allows.
 pub const MIN_NUMBER: i16 = -19999;
 /// Largest number literal RoboTalk allows. Opcodes start above this, at 20000.
 pub const MAX_NUMBER: i16 = 19999;
+
+/// Most entries the data stack can hold.
+pub const STACK_SIZE: usize = 100;
+/// Highest index of the `VSTORE` / `VRECALL` vector (it holds 0..=100).
+pub const VECTOR_MAX: i32 = 100;
+/// Jump targets must lie in 0..=4999.
+pub const MAX_DESTINATION: i32 = 4999;
+
+const END: i16 = 20110;
+
+/// π / 180 and 180 / π, with the precision RoboWar 5 uses. The extra digits
+/// matter: `30 100 SIN` gives 50 with these and 49 with the exact value.
+const PIO: f64 = 0.01745329252;
+const TPI: f64 = 57.2957795131;
+
+/// Why a robot crashed. Each kind matches one of RoboWar 5's `Buggy*` codes
+/// and its message in `ShowErrorMessage` (`MainWindow.frm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmErrorKind {
+    StackUnderflow,
+    StackOverflow,
+    NumberOutOfBounds,
+    /// `/` by zero (`BuggyDivision`).
+    DivisionByZero,
+    /// `MOD` by zero.
+    ModByZero,
+    /// A division by zero inside a trig instruction (VB runtime error 11).
+    TrigDivisionByZero,
+    SquareRootOfNegative,
+    JumpDestination,
+    UnknownOrIllegal,
+    /// Execution reached `END` (or ran past the end of the code).
+    EndOfCode,
+    /// `END` is the very first instruction: the robot has no code.
+    NotCompiled,
+    /// A VB runtime error with no message of its own (for example
+    /// `ARCSIN` of a value above 1). VB reports these as a bug in the game.
+    Internal,
+    /// An instruction this implementation does not support yet.
+    NotImplemented,
+}
+
+/// A runtime error, with the instruction that caused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmError {
+    pub kind: VmErrorKind,
+    /// Position of the failing instruction (VB's "Instruction No.").
+    pub ip: usize,
+    /// Opcode of the failing instruction.
+    pub opcode: i16,
+}
+
+impl std::fmt::Display for VmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = opcode_name(self.opcode);
+        match self.kind {
+            VmErrorKind::StackUnderflow => write!(f, "Stack underflow {name}"),
+            VmErrorKind::StackOverflow => write!(f, "Stack overflow {name}"),
+            VmErrorKind::NumberOutOfBounds => write!(f, "Number out of bounds {name}"),
+            VmErrorKind::DivisionByZero => write!(f, "Division by zero /"),
+            VmErrorKind::ModByZero => write!(f, "Mod by zero"),
+            VmErrorKind::TrigDivisionByZero => write!(f, "Division by zero {name}"),
+            VmErrorKind::SquareRootOfNegative => write!(f, "Square root of negative number"),
+            VmErrorKind::JumpDestination => write!(f, "Jump destination not in program {name}"),
+            VmErrorKind::UnknownOrIllegal => write!(f, "Unknown or illegal instruction {name}"),
+            VmErrorKind::EndOfCode => write!(f, "End of code reached"),
+            VmErrorKind::NotCompiled => write!(f, "Robot not compiled"),
+            VmErrorKind::Internal => {
+                write!(f, "Bug in the game. Please report this bug. {name}")
+            }
+            VmErrorKind::NotImplemented => write!(f, "{name} is not implemented yet"),
+        }
+    }
+}
+
+impl std::error::Error for VmError {}
+
+type Exec = Result<(), VmErrorKind>;
 
 #[derive(Debug, Clone, Default)]
 pub struct VmAction {
     pub print_text: Option<String>,
     pub play_sound: Option<u8>,
     pub set_icon: Option<u8>,
+    /// `BEEP` ran: play the system beep.
+    pub beep: bool,
+    /// `DEBUG` ran. If the robot is not being debugged yet, RoboWar 5 starts
+    /// the debugger on it (unless DEBUG is deactivated in the preferences).
+    pub debug_requested: bool,
+    /// `DEBUG` ran while this robot was being debugged: stop at a breakpoint.
+    pub breakpoint: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Vm {
     pub code: Vec<i16>,
     pub stack: Vec<i32>,
     pub variables: HashMap<i32, i32>,
-    pub call_stack: Vec<usize>,
+    /// The `VSTORE` / `VRECALL` vector, indices 0..=100.
+    pub vector: [i32; VECTOR_MAX as usize + 1],
+    /// Whether interrupts are enabled (`INTON` / `INTOFF`). Off at the start
+    /// of a battle.
+    pub interrupts_enabled: bool,
+    /// Handler addresses of pending interrupts. The last entry runs next.
+    pub interrupt_queue: Vec<i32>,
+    /// Whether this robot is being debugged, which makes `DEBUG` a
+    /// breakpoint.
+    pub debugging: bool,
     pub ip: usize,
-    pub running: bool,
-    pub error: Option<String>,
+    pub error: Option<VmError>,
     pub action: VmAction,
     /// Set by a branch that changed `ip`, so the fetch loop does not also
     /// advance past the branch target.
     jumped: bool,
     /// Set by `SYNC`: the robot gives up the rest of this chronon.
     synced: bool,
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Result of running one robot for one chronon.
@@ -379,15 +518,72 @@ impl Instruction {
     }
 }
 
+/// Checks a jump target and converts it to an instruction index.
+fn destination(addr: i32) -> Result<usize, VmErrorKind> {
+    if (0..=MAX_DESTINATION).contains(&addr) {
+        Ok(addr as usize)
+    } else {
+        Err(VmErrorKind::JumpDestination)
+    }
+}
+
+/// Fails with *Number out of bounds* if `value` is outside ±19999.
+fn in_bounds(value: i32) -> Result<i32, VmErrorKind> {
+    if value.abs() > MAX_NUMBER as i32 {
+        Err(VmErrorKind::NumberOutOfBounds)
+    } else {
+        Ok(value)
+    }
+}
+
+/// Converts a VB `Double` result to an integer with `Fix` (truncation).
+fn fix(value: f64) -> i32 {
+    value.trunc() as i32
+}
+
+/// VB's `Sgn`.
+fn sgn(value: i32) -> i32 {
+    value.signum()
+}
+
+/// VB's `Asn` helper: `Atn(x / Sqr(1 - x²))`, computed with a `Single`
+/// argument as RoboWar 5 does. Fails where VB raises a runtime error.
+fn vb_asn(x: f32) -> Result<f32, VmErrorKind> {
+    let d = -x * x + 1.0;
+    if d < 0.0 {
+        return Err(VmErrorKind::Internal);
+    }
+    let root = f64::from(d).sqrt();
+    if root == 0.0 {
+        return Err(VmErrorKind::TrigDivisionByZero);
+    }
+    Ok((f64::from(x) / root).atan() as f32)
+}
+
+/// VB's `Acn` helper: `Atn(-x / Sqr(1 - x²)) + 2 * Atn(1)`.
+fn vb_acn(x: f32) -> Result<f32, VmErrorKind> {
+    let d = -x * x + 1.0;
+    if d < 0.0 {
+        return Err(VmErrorKind::Internal);
+    }
+    let root = f64::from(d).sqrt();
+    if root == 0.0 {
+        return Err(VmErrorKind::TrigDivisionByZero);
+    }
+    Ok(((-f64::from(x) / root).atan() + 2.0 * 1f64.atan()) as f32)
+}
+
 impl Vm {
     pub fn new() -> Self {
         Self {
             code: Vec::new(),
-            stack: Vec::with_capacity(100),
+            stack: Vec::with_capacity(STACK_SIZE),
             variables: HashMap::new(),
-            call_stack: Vec::new(),
+            vector: [0; VECTOR_MAX as usize + 1],
+            interrupts_enabled: false,
+            interrupt_queue: Vec::new(),
+            debugging: false,
             ip: 0,
-            running: true,
             error: None,
             action: VmAction::default(),
             jumped: false,
@@ -395,21 +591,21 @@ impl Vm {
         }
     }
 
+    /// Clears the robot's state for a new battle, keeping its code.
     pub fn reset(&mut self) {
-        self.stack.clear();
-        self.variables.clear();
-        self.call_stack.clear();
-        self.ip = 0;
-        self.running = true;
-        self.error = None;
-        self.action = VmAction::default();
+        let code = std::mem::take(&mut self.code);
+        *self = Self {
+            code,
+            debugging: self.debugging,
+            ..Self::new()
+        };
     }
 
+    /// Pushes a value, failing on overflow. For callers outside the
+    /// instruction set (tests, the debugger); errors are recorded at `ip`.
     pub fn push(&mut self, value: i32) {
-        if self.stack.len() < 100 {
-            self.stack.push(value);
-        } else {
-            self.error = Some("Stack overflow".to_string());
+        if let Err(kind) = self.push_value(value) {
+            self.fail(kind, self.code.get(self.ip).copied().unwrap_or(END));
         }
     }
 
@@ -421,20 +617,34 @@ impl Vm {
         self.stack.last().copied()
     }
 
-    /// Whether the VM can execute another instruction.
+    /// Whether the VM can execute another instruction. It stops for good on
+    /// its first error, including reaching `END`.
     pub fn can_run(&self) -> bool {
-        self.running && self.error.is_none() && self.ip < self.code.len()
+        self.error.is_none()
+    }
+
+    fn fail(&mut self, kind: VmErrorKind, opcode: i16) {
+        self.error = Some(VmError {
+            kind,
+            ip: self.ip,
+            opcode,
+        });
     }
 
     /// Fetches and executes the instruction at `ip`, then advances `ip`
     /// unless the instruction branched. Returns the opcode executed.
     fn fetch_execute(&mut self) -> i16 {
-        let magic = self.code[self.ip];
+        // Running off the end of the code acts like reaching END.
+        let magic = self.code.get(self.ip).copied().unwrap_or(END);
         self.jumped = false;
         self.synced = false;
-        self.execute_instruction(magic);
-        if self.error.is_none() && !self.jumped {
-            self.ip += 1;
+        match self.execute_instruction(magic) {
+            Ok(()) => {
+                if !self.jumped {
+                    self.ip += 1;
+                }
+            }
+            Err(kind) => self.fail(kind, magic),
         }
         magic
     }
@@ -450,9 +660,9 @@ impl Vm {
     }
 
     /// Runs the robot for one chronon: up to `budget` instructions (its
-    /// processor speed), not counting free ones. Stops early on `SYNC`,
-    /// `END` or an error. The VM keeps its state, so the next call resumes
-    /// where this one stopped.
+    /// processor speed), not counting free ones. Stops early on `SYNC` or an
+    /// error (`END` is one). The VM keeps its state, so the next call
+    /// resumes where this one stopped.
     pub fn run_chronon(&mut self, budget: u32) -> ChrononRun {
         let mut run = ChrononRun {
             executed: 0,
@@ -472,348 +682,364 @@ impl Vm {
         run
     }
 
-    fn execute_instruction(&mut self, magic: i16) {
-        if let Some(instr) = Instruction::from_magic(magic) {
-            match instr {
-                Instruction::End => {
-                    self.running = false;
-                }
-                Instruction::Nop => {}
+    // Stack helpers. Each checks for underflow/overflow first, so a failing
+    // instruction leaves the stack as it found it (VB checks before it
+    // changes anything, too).
 
-                Instruction::Plus => {
-                    if let (Some(a), Some(b)) = (self.pop(), self.pop()) {
-                        self.push(a.wrapping_add(b));
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
+    fn push_value(&mut self, value: i32) -> Exec {
+        if self.stack.len() >= STACK_SIZE {
+            return Err(VmErrorKind::StackOverflow);
+        }
+        self.stack.push(value);
+        Ok(())
+    }
+
+    fn need(&self, n: usize) -> Exec {
+        if self.stack.len() < n {
+            Err(VmErrorKind::StackUnderflow)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn pop1(&mut self) -> Result<i32, VmErrorKind> {
+        self.stack.pop().ok_or(VmErrorKind::StackUnderflow)
+    }
+
+    /// Pops two operands, returning `(below, top)`.
+    fn pop2(&mut self) -> Result<(i32, i32), VmErrorKind> {
+        self.need(2)?;
+        let top = self.stack.pop().unwrap();
+        let below = self.stack.pop().unwrap();
+        Ok((below, top))
+    }
+
+    /// Applies a binary operator: `a b OP` pushes `f(a, b)`.
+    fn binary(&mut self, f: impl FnOnce(i32, i32) -> Result<i32, VmErrorKind>) -> Exec {
+        self.need(2)?;
+        let len = self.stack.len();
+        let result = f(self.stack[len - 2], self.stack[len - 1])?;
+        self.stack.truncate(len - 2);
+        self.stack.push(result);
+        Ok(())
+    }
+
+    /// Applies a unary operator to the top of the stack.
+    fn unary(&mut self, f: impl FnOnce(i32) -> Result<i32, VmErrorKind>) -> Exec {
+        let top = self.stack.last_mut().ok_or(VmErrorKind::StackUnderflow)?;
+        *top = f(*top)?;
+        Ok(())
+    }
+
+    fn jump_to(&mut self, target: usize) {
+        self.ip = target;
+        self.jumped = true;
+    }
+
+    /// The return address a call pushes: the instruction after this one.
+    fn return_address(&self) -> i32 {
+        self.ip as i32 + 1
+    }
+
+    fn execute_instruction(&mut self, magic: i16) -> Exec {
+        let Some(instr) = Instruction::from_magic(magic) else {
+            if (MIN_NUMBER..=MAX_NUMBER).contains(&magic) {
+                return self.push_value(magic as i32);
+            }
+            return Err(VmErrorKind::UnknownOrIllegal);
+        };
+        match instr {
+            Instruction::End => {
+                return Err(if self.ip == 0 {
+                    VmErrorKind::NotCompiled
+                } else {
+                    VmErrorKind::EndOfCode
+                });
+            }
+            Instruction::Nop => {}
+
+            Instruction::Plus => self.binary(|a, b| in_bounds(a + b))?,
+            Instruction::Minus => self.binary(|a, b| in_bounds(a - b))?,
+            Instruction::Times => self.binary(|a, b| in_bounds(a * b))?,
+            Instruction::Division => self.binary(|a, b| {
+                if b == 0 {
+                    Err(VmErrorKind::DivisionByZero)
+                } else {
+                    Ok(a / b)
+                }
+            })?,
+            // VB's Mod: the result takes the sign of the dividend, like Rust's %.
+            Instruction::Mod => self.binary(|a, b| {
+                if b == 0 {
+                    Err(VmErrorKind::ModByZero)
+                } else {
+                    Ok(a % b)
+                }
+            })?,
+            Instruction::Max => self.binary(|a, b| Ok(a.max(b)))?,
+            Instruction::Min => self.binary(|a, b| Ok(a.min(b)))?,
+
+            Instruction::More => self.binary(|a, b| Ok(i32::from(a > b)))?,
+            Instruction::Less => self.binary(|a, b| Ok(i32::from(a < b)))?,
+            Instruction::Same => self.binary(|a, b| Ok(i32::from(a == b)))?,
+            Instruction::NotSame => self.binary(|a, b| Ok(i32::from(a != b)))?,
+
+            // The logical operators treat any non-zero value as true and
+            // give 0 or 1.
+            Instruction::And => self.binary(|a, b| Ok(i32::from(a != 0 && b != 0)))?,
+            Instruction::Or => self.binary(|a, b| Ok(i32::from(a != 0 || b != 0)))?,
+            Instruction::Xor => self.binary(|a, b| Ok(i32::from((a != 0) != (b != 0))))?,
+            Instruction::Not => self.unary(|a| Ok(i32::from(a == 0)))?,
+
+            Instruction::Abs => self.unary(|a| Ok(a.abs()))?,
+            Instruction::Chs => self.unary(|a| Ok(-a))?,
+            Instruction::Sqrt => self.unary(|a| {
+                if a < 0 {
+                    Err(VmErrorKind::SquareRootOfNegative)
+                } else {
+                    Ok(fix(f64::from(a).sqrt()))
+                }
+            })?,
+            // DIST: x y -> sqrt(x² + y²), truncated.
+            Instruction::Distance => self.binary(|x, y| {
+                let (x, y) = (f64::from(x), f64::from(y));
+                Ok(fix((x * x + y * y).sqrt()))
+            })?,
+
+            // SIN / COS: angle hyp -> hyp * f(angle), truncated.
+            Instruction::Sin => {
+                self.binary(|angle, hyp| Ok(fix(f64::from(hyp) * (f64::from(angle) * PIO).sin())))?
+            }
+            Instruction::Cos => {
+                self.binary(|angle, hyp| Ok(fix(f64::from(hyp) * (f64::from(angle) * PIO).cos())))?
+            }
+            // TAN: angle hyp -> hyp * tan(90 - angle), truncated and clipped
+            // to ±19999. (RoboWar 5 measures the angle from the vertical.)
+            Instruction::Tan => self.binary(|angle, hyp| {
+                let t = (f64::from(hyp) * ((90.0 - f64::from(angle)) * PIO).tan()).trunc();
+                let max = f64::from(MAX_NUMBER);
+                let clipped = if t.abs() > max { max.copysign(t) } else { t };
+                Ok(clipped as i32)
+            })?,
+            // ARCTAN: x y -> compass heading of (x, y) in degrees, 0 = up,
+            // rounded half-to-even like VB's Round.
+            Instruction::Arctan => self.binary(|x, y| {
+                if x != 0 {
+                    let deg = TPI * (f64::from(y) / f64::from(x)).atan() + 90.0
+                        - 90.0 * f64::from(sgn(x) - 1);
+                    Ok(deg.round_ties_even() as i32)
+                } else {
+                    Ok(90 * sgn(y) * (sgn(y) + 1))
+                }
+            })?,
+            // ARCSIN / ARCCOS: hyp opp -> degrees, truncated.
+            Instruction::ArcSin => self.binary(|hyp, opp| {
+                if opp != hyp {
+                    let ratio = f64::from(opp) / f64::from(hyp);
+                    if !ratio.is_finite() {
+                        return Err(VmErrorKind::TrigDivisionByZero);
                     }
+                    Ok(fix(TPI * f64::from(vb_asn(ratio as f32)?)))
+                } else {
+                    Ok(90 * sgn(opp) * sgn(hyp))
                 }
-                Instruction::Minus => {
-                    if let (Some(a), Some(b)) = (self.pop(), self.pop()) {
-                        self.push(b.wrapping_sub(a));
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
+            })?,
+            Instruction::ArcCos => self.binary(|hyp, adj| {
+                if adj != hyp {
+                    let ratio = f64::from(adj) / f64::from(hyp);
+                    if !ratio.is_finite() {
+                        return Err(VmErrorKind::TrigDivisionByZero);
                     }
+                    Ok(fix(TPI * f64::from(vb_acn(ratio as f32)?)))
+                } else {
+                    Ok(if sgn(adj) != sgn(hyp) { 180 } else { 0 })
                 }
-                Instruction::Times => {
-                    if let (Some(a), Some(b)) = (self.pop(), self.pop()) {
-                        self.push(a.wrapping_mul(b));
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
+            })?,
+
+            Instruction::Drop => {
+                self.pop1()?;
+            }
+            Instruction::DropAll => self.stack.clear(),
+            Instruction::Dup => {
+                let top = self.peek().ok_or(VmErrorKind::StackUnderflow)?;
+                self.push_value(top)?;
+            }
+            Instruction::Swap => {
+                self.need(2)?;
+                let len = self.stack.len();
+                self.stack.swap(len - 1, len - 2);
+            }
+            // n ROLL: moves the element below the count down n places, so
+            // `1 2 3 4 5 2 ROLL` gives `1 2 5 3 4`.
+            Instruction::Roll => {
+                let n = self.peek().ok_or(VmErrorKind::StackUnderflow)?;
+                let len = self.stack.len() as i64;
+                if len < i64::from(n) + 2 {
+                    return Err(VmErrorKind::StackUnderflow);
                 }
-                Instruction::Division => {
-                    if let (Some(a), Some(b)) = (self.pop(), self.pop()) {
-                        if a != 0 {
-                            self.push(b.wrapping_div(a));
-                        } else {
-                            self.error = Some("Division by zero".to_string());
-                        }
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
+                if n < 0 && len - i64::from(n) - 1 > STACK_SIZE as i64 {
+                    // VB writes past the end of its stack array (error 9).
+                    return Err(VmErrorKind::Internal);
                 }
-                Instruction::Mod => {
-                    if let (Some(a), Some(b)) = (self.pop(), self.pop()) {
-                        if a != 0 {
-                            self.push(b.wrapping_rem(a));
-                        } else {
-                            self.error = Some("Mod by zero".to_string());
-                        }
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
+                self.stack.pop();
+                if n > 0 {
+                    let value = self.stack.pop().unwrap();
+                    let at = self.stack.len() - n as usize;
+                    self.stack.insert(at, value);
                 }
-                Instruction::More => {
-                    if let (Some(a), Some(b)) = (self.pop(), self.pop()) {
-                        self.push(if b > a { 1 } else { 0 });
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Less => {
-                    if let (Some(a), Some(b)) = (self.pop(), self.pop()) {
-                        self.push(if b < a { 1 } else { 0 });
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Same => {
-                    if let (Some(a), Some(b)) = (self.pop(), self.pop()) {
-                        self.push(if b == a { 1 } else { 0 });
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::NotSame => {
-                    if let (Some(a), Some(b)) = (self.pop(), self.pop()) {
-                        self.push(if b != a { 1 } else { 0 });
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::And => {
-                    if let (Some(a), Some(b)) = (self.pop(), self.pop()) {
-                        self.push(b & a);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Or => {
-                    if let (Some(a), Some(b)) = (self.pop(), self.pop()) {
-                        self.push(b | a);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Xor => {
-                    if let (Some(a), Some(b)) = (self.pop(), self.pop()) {
-                        self.push(b ^ a);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Not => {
-                    if let Some(a) = self.pop() {
-                        self.push(!a);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Store => {
-                    if let (Some(addr), Some(value)) = (self.pop(), self.pop()) {
-                        self.variables.insert(addr, value);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Drop => {
-                    self.pop();
-                }
-                Instruction::Swap => {
-                    if let (Some(a), Some(b)) = (self.pop(), self.pop()) {
-                        self.push(a);
-                        self.push(b);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Roll => {
-                    if let Some(count) = self.pop() {
-                        if count > 0 && count as usize <= self.stack.len() {
-                            let len = self.stack.len();
-                            let idx = len - count as usize;
-                            let value = self.stack.remove(idx);
-                            self.push(value);
-                        }
-                    }
-                }
-                Instruction::Dup => {
-                    if let Some(top) = self.peek() {
-                        self.push(top);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Jump => {
-                    if let Some(addr) = self.pop() {
-                        if addr >= 0 && (addr as usize) < 5000 {
-                            self.ip = addr as usize;
-                            self.jumped = true;
-                        } else {
-                            self.error = Some("Jump destination out of bounds".to_string());
-                        }
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Call => {
-                    if let Some(addr) = self.pop() {
-                        if addr >= 0 && (addr as usize) < 5000 {
-                            self.call_stack.push(self.ip);
-                            self.ip = addr as usize;
-                            self.jumped = true;
-                        } else {
-                            self.error = Some("Call destination out of bounds".to_string());
-                        }
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::If => {
-                    if let (Some(addr), Some(cond)) = (self.pop(), self.pop()) {
-                        if cond != 0 {
-                            if addr >= 0 && (addr as usize) < 5000 {
-                                self.ip = addr as usize;
-                                self.jumped = true;
-                            } else {
-                                self.error = Some("Jump destination out of bounds".to_string());
-                            }
-                        }
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Ife => {
-                    if let (Some(addr), Some(cond)) = (self.pop(), self.pop()) {
-                        if cond == 0 {
-                            if addr >= 0 && (addr as usize) < 5000 {
-                                self.ip = addr as usize;
-                                self.jumped = true;
-                            } else {
-                                self.error = Some("Jump destination out of bounds".to_string());
-                            }
-                        }
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Ifg => {
-                    if let (Some(addr), Some(cond)) = (self.pop(), self.pop()) {
-                        if cond > 0 {
-                            if addr >= 0 && (addr as usize) < 5000 {
-                                self.ip = addr as usize;
-                                self.jumped = true;
-                            } else {
-                                self.error = Some("Jump destination out of bounds".to_string());
-                            }
-                        }
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Ifeg => {
-                    if let (Some(addr), Some(cond)) = (self.pop(), self.pop()) {
-                        if cond >= 0 {
-                            if addr >= 0 && (addr as usize) < 5000 {
-                                self.ip = addr as usize;
-                                self.jumped = true;
-                            } else {
-                                self.error = Some("Jump destination out of bounds".to_string());
-                            }
-                        }
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Recall => {
-                    if let Some(addr) = self.pop() {
-                        self.push(*self.variables.get(&addr).unwrap_or(&0));
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::VStore => {
-                    if let Some(value) = self.pop() {
-                        self.variables.insert(0, value);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::VRecall => {
-                    self.push(*self.variables.get(&0).unwrap_or(&0));
-                }
-                Instruction::Sin => {
-                    if let Some(a) = self.pop() {
-                        self.push((a as f64).sin() as i32);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Cos => {
-                    if let Some(a) = self.pop() {
-                        self.push((a as f64).cos() as i32);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Tan => {
-                    if let Some(a) = self.pop() {
-                        self.push((a as f64).tan() as i32);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Arctan => {
-                    if let Some(a) = self.pop() {
-                        self.push((a as f64).atan() as i32);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Abs => {
-                    if let Some(a) = self.pop() {
-                        self.push(a.abs());
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Sqrt => {
-                    if let Some(a) = self.pop() {
-                        self.push((a as f64).sqrt() as i32);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Chs => {
-                    if let Some(a) = self.pop() {
-                        self.push(-a);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
-                }
-                Instruction::Register(r) => {
-                    // A quoted register is an operand: push its reference
-                    // for STORE / RECALL / SETINT / SETPARAM to consume.
-                    self.push(r.to_magic() as i32);
-                }
-                Instruction::IntOn
-                | Instruction::IntOff
-                | Instruction::Rti
-                | Instruction::SetInt
-                | Instruction::SetParam
-                | Instruction::DropAll
-                | Instruction::FlushInt
-                | Instruction::Max
-                | Instruction::Min
-                | Instruction::ArcCos
-                | Instruction::ArcSin => {
-                    self.error = Some(format!("{instr:?} is not implemented yet"));
-                }
-                Instruction::Beep => {
-                    self.action.play_sound = Some(0);
-                }
-                Instruction::Print => {
-                    if let Some(text) = self.pop() {
-                        self.action.print_text = Some(format!("{}", text));
-                    }
-                }
-                Instruction::Sync => {
-                    self.synced = true;
-                }
-                Instruction::Debug => {}
-                Instruction::Icon(n) => {
-                    self.action.set_icon = Some(n);
-                }
-                Instruction::Sound(n) => {
-                    self.action.play_sound = Some(n);
-                }
-                Instruction::Distance => {
-                    if let (Some(x1), Some(y1), Some(x2), Some(y2)) =
-                        (self.pop(), self.pop(), self.pop(), self.pop())
-                    {
-                        let dx = x2 as f64 - x1 as f64;
-                        let dy = y2 as f64 - y1 as f64;
-                        self.push(((dx * dx + dy * dy).sqrt()) as i32);
-                    } else {
-                        self.error = Some("Stack underflow".to_string());
-                    }
+                // n <= 0: VB only removes the count (a negative n writes
+                // above the top of the stack, where it is never seen).
+            }
+
+            // JUMP (and RETURN, the same opcode): addr ->
+            Instruction::Jump => {
+                let target = destination(self.peek().ok_or(VmErrorKind::StackUnderflow)?)?;
+                self.stack.pop();
+                self.jump_to(target);
+            }
+            // CALL: addr -> return-address
+            Instruction::Call => {
+                let target = destination(self.peek().ok_or(VmErrorKind::StackUnderflow)?)?;
+                let ret = self.return_address();
+                *self.stack.last_mut().unwrap() = ret;
+                self.jump_to(target);
+            }
+            // IF: cond addr -> (calls addr, leaving the return address, if
+            // cond is non-zero)
+            Instruction::If => {
+                self.need(2)?;
+                let len = self.stack.len();
+                let (cond, addr) = (self.stack[len - 2], self.stack[len - 1]);
+                if cond != 0 {
+                    let target = destination(addr)?;
+                    self.stack.truncate(len - 2);
+                    self.stack.push(self.return_address());
+                    self.jump_to(target);
+                } else {
+                    self.stack.truncate(len - 2);
                 }
             }
-        } else if (MIN_NUMBER..=MAX_NUMBER).contains(&magic) {
-            self.push(magic as i32);
-        } else {
-            self.error = Some(format!("Unknown or illegal instruction {magic}"));
+            // IFE: cond then else -> return-address (calls `then` if cond is
+            // non-zero, otherwise `else`)
+            Instruction::Ife => {
+                self.need(3)?;
+                let len = self.stack.len();
+                let (cond, then, other) = (
+                    self.stack[len - 3],
+                    self.stack[len - 2],
+                    self.stack[len - 1],
+                );
+                let target = destination(if cond != 0 { then } else { other })?;
+                self.stack.truncate(len - 3);
+                self.stack.push(self.return_address());
+                self.jump_to(target);
+            }
+            // IFG: cond addr -> (jumps to addr if cond is non-zero)
+            Instruction::Ifg => {
+                self.need(2)?;
+                let len = self.stack.len();
+                let (cond, addr) = (self.stack[len - 2], self.stack[len - 1]);
+                if cond != 0 {
+                    let target = destination(addr)?;
+                    self.jump_to(target);
+                }
+                self.stack.truncate(len - 2);
+            }
+            // IFEG: cond then else -> (jumps to `then` if cond is non-zero,
+            // otherwise `else`)
+            Instruction::Ifeg => {
+                self.need(3)?;
+                let len = self.stack.len();
+                let (cond, then, other) = (
+                    self.stack[len - 3],
+                    self.stack[len - 2],
+                    self.stack[len - 1],
+                );
+                let target = destination(if cond != 0 { then } else { other })?;
+                self.stack.truncate(len - 3);
+                self.jump_to(target);
+            }
+
+            Instruction::Store => {
+                let (value, addr) = self.pop2()?;
+                self.variables.insert(addr, value);
+            }
+            Instruction::Recall => {
+                let addr = self.pop1()?;
+                self.push_value(*self.variables.get(&addr).unwrap_or(&0))?;
+            }
+            // VSTORE: value index -> ; an index outside 0..=100 is ignored.
+            Instruction::VStore => {
+                let (value, index) = self.pop2()?;
+                if (0..=VECTOR_MAX).contains(&index) {
+                    self.vector[index as usize] = value;
+                }
+            }
+            // VRECALL: index -> value; an index outside 0..=100 reads 0.
+            Instruction::VRecall => {
+                let index = self.peek().ok_or(VmErrorKind::StackUnderflow)?;
+                let value = if (0..=VECTOR_MAX).contains(&index) {
+                    self.vector[index as usize]
+                } else {
+                    0
+                };
+                *self.stack.last_mut().unwrap() = value;
+            }
+
+            Instruction::Register(r) => {
+                // A quoted register is an operand: push its reference for
+                // STORE / RECALL / SETINT / SETPARAM to consume.
+                self.push_value(i32::from(r.to_magic()))?;
+            }
+
+            Instruction::IntOn => {
+                self.interrupts_enabled = true;
+                if let Some(&handler) = self.interrupt_queue.last() {
+                    self.push_value(self.return_address())?;
+                    self.interrupt_queue.pop();
+                    self.interrupts_enabled = false;
+                    // Handlers are checked when SETINT installs them.
+                    self.jump_to(handler as usize);
+                }
+            }
+            Instruction::IntOff => self.interrupts_enabled = false,
+            // RTI: return-address -> ; or, if another interrupt is queued,
+            // goes straight to its handler and keeps the return address.
+            Instruction::Rti => {
+                let ret = self.peek().ok_or(VmErrorKind::StackUnderflow)?;
+                self.interrupts_enabled = true;
+                if let Some(handler) = self.interrupt_queue.pop() {
+                    self.interrupts_enabled = false;
+                    self.jump_to(handler as usize);
+                } else {
+                    let target = destination(ret)?;
+                    self.stack.pop();
+                    self.jump_to(target);
+                }
+            }
+            Instruction::FlushInt => self.interrupt_queue.clear(),
+            Instruction::SetInt | Instruction::SetParam => {
+                return Err(VmErrorKind::NotImplemented);
+            }
+
+            Instruction::Beep => self.action.beep = true,
+            // PRINT shows the top of the stack and leaves it there.
+            Instruction::Print => {
+                let value = self.peek().ok_or(VmErrorKind::StackUnderflow)?;
+                self.action.print_text = Some(value.to_string());
+            }
+            Instruction::Sync => self.synced = true,
+            Instruction::Debug => {
+                self.action.debug_requested = true;
+                if self.debugging {
+                    self.action.breakpoint = true;
+                    self.synced = true;
+                }
+            }
+            Instruction::Icon(n) => self.action.set_icon = Some(n),
+            Instruction::Sound(n) => self.action.play_sound = Some(n),
         }
+        Ok(())
     }
 }
 
@@ -823,8 +1049,8 @@ mod tests {
 
     const END: i16 = 20110;
 
-    /// Runs `code` (an `END` is appended) to completion and returns the VM.
-    fn run(code: &[i16]) -> Vm {
+    /// Runs `code` (an `END` is appended) until it stops.
+    fn run_to_stop(code: &[i16]) -> Vm {
         let mut vm = Vm::new();
         vm.code = code.to_vec();
         vm.code.push(END);
@@ -834,6 +1060,27 @@ mod tests {
             }
         }
         panic!("program did not finish");
+    }
+
+    /// Runs `code` (an `END` is appended), checks that it got as far as the
+    /// `END` without crashing, and returns the VM.
+    fn run(code: &[i16]) -> Vm {
+        let vm = run_to_stop(code);
+        let error = vm.error.expect("stopped");
+        assert_eq!(error.kind, VmErrorKind::EndOfCode, "crashed: {error}");
+        vm
+    }
+
+    /// Runs `code` (an `END` is appended) and returns the error it crashed
+    /// with before reaching the `END`.
+    fn crash(code: &[i16]) -> VmError {
+        let error = run_to_stop(code).error.expect("stopped");
+        assert_ne!(error.kind, VmErrorKind::EndOfCode, "did not crash");
+        error
+    }
+
+    fn crash_kind(code: &[i16]) -> VmErrorKind {
+        crash(code).kind
     }
 
     fn vm_with(code: &[i16]) -> Vm {
@@ -850,7 +1097,8 @@ mod tests {
     fn test_vm_basic_math() {
         let mut vm = Vm::new();
         vm.stack = vec![3, 5];
-        vm.execute_instruction(Instruction::Plus.to_magic());
+        vm.execute_instruction(Instruction::Plus.to_magic())
+            .unwrap();
         assert_eq!(vm.stack.last(), Some(&8));
     }
 
@@ -868,7 +1116,10 @@ mod tests {
 
     #[test]
     fn division_by_zero_is_an_error() {
-        assert!(run(&[1, 0, op(Instruction::Division)]).error.is_some());
+        assert_eq!(
+            crash_kind(&[1, 0, op(Instruction::Division)]),
+            VmErrorKind::DivisionByZero
+        );
     }
 
     #[test]
@@ -893,7 +1144,7 @@ mod tests {
     fn abs_and_chs() {
         let mut vm = Vm::new();
         vm.stack = vec![-8];
-        vm.execute_instruction(op(Instruction::Abs));
+        vm.execute_instruction(op(Instruction::Abs)).unwrap();
         assert_eq!(vm.stack, vec![8]);
         assert_eq!(run(&[3, op(Instruction::Chs)]).stack, vec![-3]);
     }
@@ -904,16 +1155,38 @@ mod tests {
     }
 
     #[test]
-    fn end_stops_execution() {
+    fn reaching_end_crashes_the_robot() {
+        // RoboWar 5 treats END as "End of code reached", a fatal error.
         let vm = run(&[1, END, 2]);
         assert_eq!(vm.stack, vec![1]);
-        assert!(!vm.running);
+        assert_eq!(vm.error.unwrap().ip, 1);
+        assert!(!vm.can_run());
+    }
+
+    #[test]
+    fn end_as_first_instruction_means_not_compiled() {
+        let vm = run_to_stop(&[]);
+        assert_eq!(vm.error.unwrap().kind, VmErrorKind::NotCompiled);
+        assert_eq!(vm.error.unwrap().to_string(), "Robot not compiled");
+    }
+
+    #[test]
+    fn running_off_the_end_of_the_code_is_end_of_code() {
+        let mut vm = vm_with(&[1]);
+        vm.run_chronon(50);
+        assert_eq!(vm.error.unwrap().kind, VmErrorKind::EndOfCode);
     }
 
     #[test]
     fn binary_operator_on_short_stack_underflows() {
-        assert!(run(&[1, op(Instruction::Plus)]).error.is_some());
-        assert!(run(&[op(Instruction::Dup)]).error.is_some());
+        assert_eq!(
+            crash_kind(&[1, op(Instruction::Plus)]),
+            VmErrorKind::StackUnderflow
+        );
+        assert_eq!(
+            crash_kind(&[op(Instruction::Dup)]),
+            VmErrorKind::StackUnderflow
+        );
     }
 
     #[test]
@@ -1122,21 +1395,20 @@ mod tests {
         assert_eq!(run(&[10, 3, 20115]).stack, vec![1]);
         let mut vm = Vm::new();
         vm.stack = vec![-69, 360];
-        vm.execute_instruction(20115);
+        vm.execute_instruction(20115).unwrap();
         assert_eq!(vm.stack, vec![-69]);
     }
 
     #[test]
     fn unimplemented_instructions_report_an_error() {
-        let vm = run(&[op(Instruction::IntOn)]);
-        assert_eq!(vm.error.as_deref(), Some("IntOn is not implemented yet"));
+        let error = crash(&[1, 2, op(Instruction::SetInt)]);
+        assert_eq!(error.to_string(), "SETINT is not implemented yet");
     }
 
     #[test]
     fn number_literals_across_the_full_range_are_pushed() {
         let vm = run(&[0, 999, 1000, 4982, 19999, -1, -3, -19999]);
         assert_eq!(vm.stack, vec![0, 999, 1000, 4982, 19999, -1, -3, -19999]);
-        assert!(vm.error.is_none());
     }
 
     #[test]
@@ -1147,11 +1419,11 @@ mod tests {
     #[test]
     fn unknown_opcodes_are_illegal_instructions() {
         for magic in [-20000, 20158, 20342, 20369, i16::MAX, i16::MIN] {
-            let vm = run(&[magic]);
+            let error = crash(&[magic]);
+            assert_eq!(error.kind, VmErrorKind::UnknownOrIllegal, "{magic}");
             assert_eq!(
-                vm.error,
-                Some(format!("Unknown or illegal instruction {magic}")),
-                "{magic}"
+                error.to_string(),
+                format!("Unknown or illegal instruction {magic}")
             );
         }
     }
@@ -1169,14 +1441,19 @@ mod tests {
     #[test]
     fn taken_conditional_branches_land_on_their_target() {
         // 0: cond  1: 4  2: branch  3: 111  4: 333  5: END
-        for (branch, cond) in [
-            (Instruction::If, 1),
-            (Instruction::Ife, 0),
-            (Instruction::Ifg, 1),
-            (Instruction::Ifeg, 0),
-        ] {
-            let vm = run(&[cond, TARGET, op(branch), 111, 333]);
-            assert_eq!(vm.stack, vec![333], "{branch:?}");
+        let vm = run(&[1, TARGET, op(Instruction::Ifg), 111, 333]);
+        assert_eq!(vm.stack, vec![333]);
+        // IF is a call: it leaves the return address (3).
+        let vm = run(&[1, TARGET, op(Instruction::If), 111, 333]);
+        assert_eq!(vm.stack, vec![3, 333]);
+        // 0: cond  1: 5  2: 4  3: branch  4: 111  5: 333  6: END
+        for (cond, expected) in [(1, vec![333]), (0, vec![111, 333])] {
+            let vm = run(&[cond, 5, 4, op(Instruction::Ifeg), 111, 333]);
+            assert_eq!(vm.stack, expected, "IFEG {cond}");
+        }
+        for (cond, expected) in [(1, vec![4, 333]), (0, vec![4, 111, 333])] {
+            let vm = run(&[cond, 5, 4, op(Instruction::Ife), 111, 333]);
+            assert_eq!(vm.stack, expected, "IFE {cond}");
         }
     }
 
@@ -1188,8 +1465,9 @@ mod tests {
 
     #[test]
     fn call_lands_on_its_target() {
+        // CALL replaces the address with the return address (2).
         let vm = run(&[3, op(Instruction::Call), 111, 333]);
-        assert_eq!(vm.stack, vec![333]);
+        assert_eq!(vm.stack, vec![2, 333]);
     }
 
     #[test]
@@ -1209,14 +1487,23 @@ mod tests {
         let mut vm = Vm::new();
         vm.code = vec![1, 2];
         assert!(vm.step_instruction());
+        assert!(vm.step_instruction());
+        // The next step runs off the end, which acts like END.
         assert!(!vm.step_instruction());
         assert_eq!(vm.stack, vec![1, 2]);
+        assert_eq!(vm.error.unwrap().kind, VmErrorKind::EndOfCode);
     }
 
     #[test]
     fn jump_out_of_bounds_is_an_error() {
-        assert!(run(&[5000, op(Instruction::Jump)]).error.is_some());
-        assert!(run(&[-1, op(Instruction::Jump)]).error.is_some());
+        assert_eq!(
+            crash_kind(&[5000, op(Instruction::Jump)]),
+            VmErrorKind::JumpDestination
+        );
+        assert_eq!(
+            crash_kind(&[-1, op(Instruction::Jump)]),
+            VmErrorKind::JumpDestination
+        );
     }
 
     /// 0: 1  1: 0  2: JUMP -- pushes a 1 every three instructions, forever.
@@ -1312,7 +1599,7 @@ mod tests {
 
         let mut vm = vm_with(&[op(Instruction::Plus), 1, 2]);
         assert_eq!(vm.run_chronon(50).executed, 1);
-        assert!(vm.error.is_some());
+        assert_eq!(vm.error.unwrap().kind, VmErrorKind::StackUnderflow);
     }
 
     #[test]
@@ -1329,5 +1616,401 @@ mod tests {
                 assert_eq!(instr.to_magic(), magic, "{instr:?}");
             }
         }
+    }
+
+    // ---- P1: semantics of the existing ops, checked against Combat() ----
+
+    use Instruction as I;
+
+    #[test]
+    fn arithmetic_results_outside_19999_are_out_of_bounds() {
+        let error = crash(&[19999, 1, op(I::Plus)]);
+        assert_eq!(error.kind, VmErrorKind::NumberOutOfBounds);
+        assert_eq!(error.to_string(), "Number out of bounds +");
+        assert_eq!(
+            crash_kind(&[-19999, 1, op(I::Minus)]),
+            VmErrorKind::NumberOutOfBounds
+        );
+        assert_eq!(
+            crash_kind(&[200, 100, op(I::Times)]),
+            VmErrorKind::NumberOutOfBounds
+        );
+        // The limit itself is fine.
+        assert_eq!(run(&[19998, 1, op(I::Plus)]).stack, vec![19999]);
+        assert_eq!(run(&[-19998, 1, op(I::Minus)]).stack, vec![-19999]);
+    }
+
+    #[test]
+    fn division_truncates_toward_zero() {
+        assert_eq!(run(&[-7, 2, op(I::Division)]).stack, vec![-3]);
+    }
+
+    #[test]
+    fn mod_by_zero_is_an_error() {
+        let error = crash(&[5, 0, op(I::Mod)]);
+        assert_eq!(error.kind, VmErrorKind::ModByZero);
+        assert_eq!(error.to_string(), "Mod by zero");
+    }
+
+    #[test]
+    fn appendix_e_examples() {
+        assert_eq!(
+            run(&[1, 2, 3, 4, 5, 2, op(I::Roll)]).stack,
+            vec![1, 2, 5, 3, 4]
+        );
+        assert_eq!(run(&[-5, 0, op(I::Arctan)]).stack, vec![270]);
+        assert_eq!(run(&[30, 100, op(I::Sin)]).stack, vec![50]);
+        assert_eq!(run(&[-69, 360, op(I::Mod)]).stack, vec![-69]);
+    }
+
+    #[test]
+    fn logical_operators_give_0_or_1() {
+        for (a, b, and, or, xor) in [
+            (0, 0, 0, 0, 0),
+            (0, 5, 0, 1, 1),
+            (6, 0, 0, 1, 1),
+            (6, 5, 1, 1, 0),
+        ] {
+            assert_eq!(run(&[a, b, op(I::And)]).stack, vec![and], "{a} AND {b}");
+            assert_eq!(run(&[a, b, op(I::Or)]).stack, vec![or], "{a} OR {b}");
+            assert_eq!(run(&[a, b, op(I::Xor)]).stack, vec![xor], "{a} XOR {b}");
+        }
+        assert_eq!(run(&[0, op(I::Not)]).stack, vec![1]);
+        assert_eq!(run(&[7, op(I::Not)]).stack, vec![0]);
+        assert_eq!(run(&[-1, op(I::Not)]).stack, vec![0]);
+    }
+
+    #[test]
+    fn roll_moves_the_element_down_n_places() {
+        assert_eq!(run(&[1, 2, 3, 1, op(I::Roll)]).stack, vec![1, 3, 2]);
+        // 0 ROLL only removes the count.
+        assert_eq!(run(&[1, 2, 3, 0, op(I::Roll)]).stack, vec![1, 2, 3]);
+        // Rolling all the way to the bottom.
+        assert_eq!(run(&[1, 2, 3, 2, op(I::Roll)]).stack, vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn roll_needs_n_plus_one_elements_below_the_count() {
+        assert_eq!(
+            crash_kind(&[1, 2, 2, op(I::Roll)]),
+            VmErrorKind::StackUnderflow
+        );
+        assert_eq!(crash_kind(&[op(I::Roll)]), VmErrorKind::StackUnderflow);
+    }
+
+    #[test]
+    fn call_and_return_use_the_data_stack() {
+        // 0: 5  1: CALL  2: 7  3: 9  4: (pad)  5: 4  6: SWAP  7: JUMP(=RETURN)
+        // The subroutine at 5 pushes 4, swaps it under the return address,
+        // and returns to 2.
+        let code = [5, op(I::Call), 7, END, 0, 4, op(I::Swap), op(I::Jump)];
+        let vm = run_to_stop(&code);
+        assert_eq!(vm.stack, vec![4, 7]);
+        assert_eq!(vm.error.unwrap().ip, 3);
+    }
+
+    #[test]
+    fn ifg_branches_on_any_non_zero_value() {
+        // 0: cond  1: 4  2: IFG  3: 111  4: 333
+        let vm = run(&[-1, TARGET, op(I::Ifg), 111, 333]);
+        assert_eq!(vm.stack, vec![333]);
+        let vm = run(&[0, TARGET, op(I::Ifg), 111, 333]);
+        assert_eq!(vm.stack, vec![111, 333]);
+    }
+
+    #[test]
+    fn ife_and_ifeg_need_three_operands() {
+        assert_eq!(crash_kind(&[1, 4, op(I::Ife)]), VmErrorKind::StackUnderflow);
+        assert_eq!(
+            crash_kind(&[1, 4, op(I::Ifeg)]),
+            VmErrorKind::StackUnderflow
+        );
+    }
+
+    #[test]
+    fn branches_to_bad_destinations_crash_without_changing_the_stack() {
+        for code in [
+            vec![1, 5000, op(I::If)],
+            vec![1, 5000, op(I::Ifg)],
+            vec![1, 5000, 0, op(I::Ife)],
+            vec![0, 0, -1, op(I::Ifeg)],
+            vec![5000, op(I::Call)],
+        ] {
+            let vm = run_to_stop(&code);
+            let error = vm.error.unwrap();
+            assert_eq!(error.kind, VmErrorKind::JumpDestination, "{code:?}");
+            assert_eq!(
+                vm.stack,
+                code[..code.len() - 1]
+                    .iter()
+                    .map(|&v| v as i32)
+                    .collect::<Vec<_>>()
+            );
+        }
+        // An untaken branch never looks at its destination.
+        assert!(run(&[0, 5000, op(I::If)]).stack.is_empty());
+    }
+
+    #[test]
+    fn trig_follows_vb_rounding() {
+        assert_eq!(run(&[0, 100, op(I::Cos)]).stack, vec![100]);
+        // VB's rounded π/180 puts 60° just past 60, so this truncates to 49.
+        assert_eq!(run(&[60, 100, op(I::Cos)]).stack, vec![49]);
+        assert_eq!(run(&[-30, 100, op(I::Sin)]).stack, vec![-50]);
+        assert_eq!(run(&[45, 100, op(I::Tan)]).stack, vec![100]);
+        assert_eq!(run(&[90, 100, op(I::Tan)]).stack, vec![0]);
+    }
+
+    #[test]
+    fn tan_is_clipped_to_19999() {
+        // 1000 * tan(89°) is about 57290.
+        assert_eq!(run(&[1, 1000, op(I::Tan)]).stack, vec![19999]);
+        assert_eq!(run(&[1, -1000, op(I::Tan)]).stack, vec![-19999]);
+        // VB's rounded π/180 puts tan(90°) just past the asymptote, so it is
+        // hugely negative there.
+        assert_eq!(run(&[0, 100, op(I::Tan)]).stack, vec![-19999]);
+    }
+
+    #[test]
+    fn arctan_gives_compass_headings() {
+        for (x, y, heading) in [
+            (0, -5, 0),
+            (5, 0, 90),
+            (0, 5, 180),
+            (-5, 0, 270),
+            (5, 5, 135),
+            (-5, -5, 315),
+            (0, 0, 0),
+        ] {
+            assert_eq!(run(&[x, y, op(I::Arctan)]).stack, vec![heading], "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn arcsin_and_arccos_give_degrees() {
+        assert_eq!(run(&[100, 50, op(I::ArcSin)]).stack, vec![30]);
+        assert_eq!(run(&[100, -50, op(I::ArcSin)]).stack, vec![-30]);
+        assert_eq!(run(&[10, 7, op(I::ArcSin)]).stack, vec![44]);
+        assert_eq!(run(&[100, 100, op(I::ArcSin)]).stack, vec![90]);
+        assert_eq!(run(&[-100, -100, op(I::ArcSin)]).stack, vec![90]);
+        assert_eq!(run(&[100, 50, op(I::ArcCos)]).stack, vec![60]);
+        assert_eq!(run(&[100, -50, op(I::ArcCos)]).stack, vec![120]);
+        assert_eq!(run(&[100, 0, op(I::ArcCos)]).stack, vec![90]);
+        assert_eq!(run(&[100, 100, op(I::ArcCos)]).stack, vec![0]);
+    }
+
+    #[test]
+    fn arcsin_and_arccos_crash_where_vb_does() {
+        // Ratio above 1: VB's Sqr of a negative number.
+        assert_eq!(crash_kind(&[50, 100, op(I::ArcSin)]), VmErrorKind::Internal);
+        assert_eq!(crash_kind(&[50, 100, op(I::ArcCos)]), VmErrorKind::Internal);
+        // Zero hypotenuse, and a ratio of exactly -1, divide by zero.
+        let error = crash(&[0, 5, op(I::ArcSin)]);
+        assert_eq!(error.kind, VmErrorKind::TrigDivisionByZero);
+        assert_eq!(error.to_string(), "Division by zero ARCSIN");
+        assert_eq!(
+            crash_kind(&[100, -100, op(I::ArcCos)]),
+            VmErrorKind::TrigDivisionByZero
+        );
+    }
+
+    #[test]
+    fn dist_takes_two_operands() {
+        assert_eq!(run(&[3, 4, op(I::Distance)]).stack, vec![5]);
+        assert_eq!(run(&[9, -3, 4, op(I::Distance)]).stack, vec![9, 5]);
+        assert_eq!(run(&[1, 1, op(I::Distance)]).stack, vec![1]);
+    }
+
+    #[test]
+    fn sqrt_truncates_and_rejects_negatives() {
+        assert_eq!(run(&[10, op(I::Sqrt)]).stack, vec![3]);
+        let error = crash(&[-4, op(I::Sqrt)]);
+        assert_eq!(error.kind, VmErrorKind::SquareRootOfNegative);
+        assert_eq!(error.to_string(), "Square root of negative number");
+    }
+
+    #[test]
+    fn drop_on_an_empty_stack_underflows() {
+        let error = crash(&[op(I::Drop)]);
+        assert_eq!(error.to_string(), "Stack underflow DROP");
+    }
+
+    #[test]
+    fn dropall_max_and_min() {
+        assert!(run(&[1, 2, 3, op(I::DropAll)]).stack.is_empty());
+        assert!(run(&[op(I::DropAll)]).stack.is_empty());
+        assert_eq!(run(&[3, -8, op(I::Max)]).stack, vec![3]);
+        assert_eq!(run(&[3, -8, op(I::Min)]).stack, vec![-8]);
+    }
+
+    #[test]
+    fn print_leaves_its_value_on_the_stack() {
+        let vm = run(&[42, op(I::Print)]);
+        assert_eq!(vm.stack, vec![42]);
+        assert_eq!(vm.action.print_text.as_deref(), Some("42"));
+        assert_eq!(crash_kind(&[op(I::Print)]), VmErrorKind::StackUnderflow);
+    }
+
+    #[test]
+    fn beep_is_its_own_action() {
+        let vm = run(&[op(I::Beep)]);
+        assert!(vm.action.beep);
+        assert_eq!(vm.action.play_sound, None);
+    }
+
+    #[test]
+    fn vector_holds_101_entries() {
+        // 7 0 VSTORE  9 100 VSTORE  0 VRECALL  100 VRECALL
+        let vm = run(&[
+            7,
+            0,
+            op(I::VStore),
+            9,
+            100,
+            op(I::VStore),
+            0,
+            op(I::VRecall),
+            100,
+            op(I::VRecall),
+        ]);
+        assert_eq!(vm.stack, vec![7, 9]);
+    }
+
+    #[test]
+    fn vector_ignores_out_of_range_indices() {
+        let vm = run(&[
+            5,
+            101,
+            op(I::VStore),
+            5,
+            -1,
+            op(I::VStore),
+            101,
+            op(I::VRecall),
+            -1,
+            op(I::VRecall),
+        ]);
+        assert_eq!(vm.stack, vec![0, 0]);
+        assert_eq!(vm.vector, [0; 101]);
+    }
+
+    #[test]
+    fn debug_is_a_breakpoint_only_while_debugging() {
+        // DEBUG 1 2
+        let mut vm = vm_with(&[op(I::Debug), 1, 2]);
+        vm.run_chronon(50);
+        assert!(vm.action.debug_requested);
+        assert!(!vm.action.breakpoint);
+        assert_eq!(vm.stack, vec![1, 2]);
+
+        let mut vm = vm_with(&[op(I::Debug), 1, 2]);
+        vm.debugging = true;
+        let run = vm.run_chronon(50);
+        assert!(vm.action.breakpoint);
+        assert_eq!(
+            run,
+            ChrononRun {
+                executed: 1,
+                charged: 0
+            }
+        );
+        assert_eq!(vm.ip, 1);
+    }
+
+    #[test]
+    fn inton_and_intoff_toggle_interrupts() {
+        let mut vm = vm_with(&[op(I::IntOn), op(I::IntOff), op(I::IntOn), 1]);
+        assert!(!vm.interrupts_enabled);
+        vm.step_instruction();
+        assert!(vm.interrupts_enabled);
+        vm.step_instruction();
+        assert!(!vm.interrupts_enabled);
+    }
+
+    #[test]
+    fn inton_runs_a_queued_interrupt() {
+        // 0: INTON  1: 111  2: (handler) 222
+        let mut vm = vm_with(&[op(I::IntOn), 111, 222]);
+        vm.interrupt_queue = vec![2];
+        vm.step_instruction();
+        assert_eq!(vm.ip, 2);
+        assert_eq!(vm.stack, vec![1]);
+        assert!(!vm.interrupts_enabled);
+        assert!(vm.interrupt_queue.is_empty());
+    }
+
+    #[test]
+    fn rti_returns_or_chains_to_the_next_interrupt() {
+        // 0: 3  1: RTI  2: 111  3: 222
+        let mut vm = vm_with(&[3, op(I::Rti), 111, 222]);
+        vm.run_chronon(2);
+        assert_eq!(vm.ip, 3);
+        assert!(vm.stack.is_empty());
+        assert!(vm.interrupts_enabled);
+
+        // With another interrupt queued, RTI goes to its handler and keeps
+        // the return address for it.
+        let mut vm = vm_with(&[3, op(I::Rti), 111, 222]);
+        vm.interrupt_queue = vec![2];
+        vm.run_chronon(2);
+        assert_eq!(vm.ip, 2);
+        assert_eq!(vm.stack, vec![3]);
+        assert!(!vm.interrupts_enabled);
+
+        assert_eq!(crash_kind(&[op(I::Rti)]), VmErrorKind::StackUnderflow);
+        assert_eq!(
+            crash_kind(&[5000, op(I::Rti)]),
+            VmErrorKind::JumpDestination
+        );
+    }
+
+    #[test]
+    fn flushint_empties_the_queue() {
+        let mut vm = vm_with(&[op(I::FlushInt), 1]);
+        vm.interrupt_queue = vec![1, 2, 3];
+        vm.step_instruction();
+        assert!(vm.interrupt_queue.is_empty());
+    }
+
+    #[test]
+    fn errors_record_the_failing_instruction() {
+        // 0: 1  1: 2  2: SQRT ok  3: -1  4: SQRT crash
+        let error = crash(&[1, 2, op(I::Sqrt), -1, op(I::Sqrt)]);
+        assert_eq!(error.ip, 4);
+        assert_eq!(error.opcode, op(I::Sqrt));
+    }
+
+    #[test]
+    fn stack_overflow_names_the_instruction() {
+        let mut code = vec![1; 100];
+        code.push(op(I::Dup));
+        let error = crash(&code);
+        assert_eq!(error.to_string(), "Stack overflow DUP");
+        assert_eq!(error.ip, 100);
+    }
+
+    #[test]
+    fn reset_clears_battle_state_but_keeps_code() {
+        let mut vm = vm_with(&[1, 2, 3, 0, op(I::VStore)]);
+        vm.run_chronon(50);
+        vm.interrupts_enabled = true;
+        vm.reset();
+        assert_eq!(vm.code.len(), 5);
+        assert!(vm.stack.is_empty() && vm.error.is_none() && !vm.interrupts_enabled);
+        assert_eq!(vm.vector[0], 0);
+        assert_eq!(vm.ip, 0);
+    }
+
+    #[test]
+    fn names_match_vb() {
+        assert_eq!(opcode_name(20007), "!");
+        assert_eq!(opcode_name(20139), "DIST");
+        assert_eq!(opcode_name(20127), "ICON2");
+        assert_eq!(opcode_name(20152), "SND9");
+        assert_eq!(opcode_name(20300), "A'");
+        assert_eq!(opcode_name(20331), "SPEEDX'");
+        assert_eq!(opcode_name(20368), "MEGANUKE'");
+        assert_eq!(opcode_name(20159), "DROPALL");
+        assert_eq!(opcode_name(-12), "-12");
     }
 }
