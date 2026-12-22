@@ -349,6 +349,34 @@ pub struct Vm {
     /// Set by a branch that changed `ip`, so the fetch loop does not also
     /// advance past the branch target.
     jumped: bool,
+    /// Set by `SYNC`: the robot gives up the rest of this chronon.
+    synced: bool,
+}
+
+/// Result of running one robot for one chronon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChrononRun {
+    /// Instructions executed, including the free ones.
+    pub executed: u32,
+    /// Instructions charged against the processor-speed budget.
+    pub charged: u32,
+}
+
+impl Instruction {
+    /// Whether the instruction is free, i.e. does not use up one of the
+    /// robot's instructions for the chronon. RoboWar 5 refunds the cycle
+    /// for ICONx, SNDx, BEEP, PRINT and DEBUG (`MainWindow.frm`,
+    /// `ChrononExecutor1 = ChrononExecutor1 - 1`).
+    pub fn is_free(&self) -> bool {
+        matches!(
+            self,
+            Instruction::Icon(_)
+                | Instruction::Sound(_)
+                | Instruction::Beep
+                | Instruction::Print
+                | Instruction::Debug
+        )
+    }
 }
 
 impl Vm {
@@ -363,6 +391,7 @@ impl Vm {
             error: None,
             action: VmAction::default(),
             jumped: false,
+            synced: false,
         }
     }
 
@@ -392,33 +421,55 @@ impl Vm {
         self.stack.last().copied()
     }
 
-    pub fn step_instruction(&mut self) -> bool {
-        if !self.running || self.ip >= self.code.len() || self.error.is_some() {
-            return false;
-        }
-
-        let instr = self.code[self.ip];
-        self.jumped = false;
-        self.execute_instruction(instr);
-
-        if self.error.is_some() || !self.running {
-            return false;
-        }
-        if !self.jumped {
-            self.ip += 1;
-        }
-        self.ip < self.code.len()
+    /// Whether the VM can execute another instruction.
+    pub fn can_run(&self) -> bool {
+        self.running && self.error.is_none() && self.ip < self.code.len()
     }
 
-    pub fn execute(&mut self) {
-        while self.running && self.ip < self.code.len() && self.error.is_none() {
-            let instr = self.code[self.ip];
-            self.jumped = false;
-            self.execute_instruction(instr);
-            if self.error.is_none() && !self.jumped {
-                self.ip += 1;
+    /// Fetches and executes the instruction at `ip`, then advances `ip`
+    /// unless the instruction branched. Returns the opcode executed.
+    fn fetch_execute(&mut self) -> i16 {
+        let magic = self.code[self.ip];
+        self.jumped = false;
+        self.synced = false;
+        self.execute_instruction(magic);
+        if self.error.is_none() && !self.jumped {
+            self.ip += 1;
+        }
+        magic
+    }
+
+    /// Executes a single instruction, ignoring the chronon budget (for the
+    /// debugger). Returns whether the VM can keep running.
+    pub fn step_instruction(&mut self) -> bool {
+        if !self.can_run() {
+            return false;
+        }
+        self.fetch_execute();
+        self.can_run()
+    }
+
+    /// Runs the robot for one chronon: up to `budget` instructions (its
+    /// processor speed), not counting free ones. Stops early on `SYNC`,
+    /// `END` or an error. The VM keeps its state, so the next call resumes
+    /// where this one stopped.
+    pub fn run_chronon(&mut self, budget: u32) -> ChrononRun {
+        let mut run = ChrononRun {
+            executed: 0,
+            charged: 0,
+        };
+        while run.charged < budget && self.can_run() {
+            let magic = self.fetch_execute();
+            run.executed += 1;
+            let free = Instruction::from_magic(magic).is_some_and(|i| i.is_free());
+            if !free {
+                run.charged += 1;
+            }
+            if self.synced {
+                break;
             }
         }
+        run
     }
 
     fn execute_instruction(&mut self, magic: i16) {
@@ -736,7 +787,9 @@ impl Vm {
                         self.action.print_text = Some(format!("{}", text));
                     }
                 }
-                Instruction::Sync => {}
+                Instruction::Sync => {
+                    self.synced = true;
+                }
                 Instruction::Debug => {}
                 Instruction::Icon(n) => {
                     self.action.set_icon = Some(n);
@@ -770,12 +823,22 @@ mod tests {
 
     const END: i16 = 20110;
 
-    /// Runs `code` (an `END` is appended) and returns the finished VM.
+    /// Runs `code` (an `END` is appended) to completion and returns the VM.
     fn run(code: &[i16]) -> Vm {
         let mut vm = Vm::new();
         vm.code = code.to_vec();
         vm.code.push(END);
-        vm.execute();
+        for _ in 0..10_000 {
+            if !vm.step_instruction() {
+                return vm;
+            }
+        }
+        panic!("program did not finish");
+    }
+
+    fn vm_with(code: &[i16]) -> Vm {
+        let mut vm = Vm::new();
+        vm.code = code.to_vec();
         vm
     }
 
@@ -1154,6 +1217,109 @@ mod tests {
     fn jump_out_of_bounds_is_an_error() {
         assert!(run(&[5000, op(Instruction::Jump)]).error.is_some());
         assert!(run(&[-1, op(Instruction::Jump)]).error.is_some());
+    }
+
+    /// 0: 1  1: 0  2: JUMP -- pushes a 1 every three instructions, forever.
+    fn endless_pusher() -> Vm {
+        vm_with(&[1, 0, op(Instruction::Jump)])
+    }
+
+    #[test]
+    fn run_chronon_stops_at_the_budget() {
+        let mut vm = endless_pusher();
+        let run = vm.run_chronon(10);
+        assert_eq!(
+            run,
+            ChrononRun {
+                executed: 10,
+                charged: 10
+            }
+        );
+        // 1 0 JUMP | 1 0 JUMP | 1 0 JUMP | 1
+        assert_eq!(vm.stack, vec![1, 1, 1, 1]);
+        assert_eq!(vm.ip, 1);
+    }
+
+    #[test]
+    fn run_chronon_resumes_where_it_stopped() {
+        let mut vm = endless_pusher();
+        vm.run_chronon(10);
+        vm.run_chronon(5);
+        // Resumes at ip 1: 0 JUMP | 1 0 JUMP -> one more 1, back at ip 0.
+        assert_eq!(vm.stack, vec![1; 5]);
+        assert_eq!(vm.ip, 0);
+    }
+
+    #[test]
+    fn processor_speeds_give_matching_budgets() {
+        for speed in [5, 10, 15, 30, 50] {
+            let mut vm = endless_pusher();
+            assert_eq!(vm.run_chronon(speed).charged, speed);
+        }
+    }
+
+    #[test]
+    fn free_instructions_do_not_use_the_budget() {
+        // ICON1 SND2 BEEP DEBUG 7 PRINT 8 9
+        let mut vm = vm_with(&[
+            op(Instruction::Icon(1)),
+            op(Instruction::Sound(2)),
+            op(Instruction::Beep),
+            op(Instruction::Debug),
+            7,
+            op(Instruction::Print),
+            8,
+            9,
+        ]);
+        let run = vm.run_chronon(2);
+        assert_eq!(
+            run,
+            ChrononRun {
+                executed: 7,
+                charged: 2
+            }
+        );
+        // Stopped after charging "7" and "8"; "9" was not reached.
+        assert_eq!(vm.stack.last(), Some(&8));
+        assert_eq!(vm.ip, 7);
+    }
+
+    #[test]
+    fn sync_ends_the_chronon_and_resumes_after_it() {
+        // 1 SYNC 2 3
+        let mut vm = vm_with(&[1, op(Instruction::Sync), 2, 3]);
+        let run = vm.run_chronon(50);
+        assert_eq!(
+            run,
+            ChrononRun {
+                executed: 2,
+                charged: 2
+            }
+        );
+        assert_eq!(vm.stack, vec![1]);
+        assert_eq!(vm.ip, 2);
+
+        vm.run_chronon(50);
+        assert_eq!(vm.stack, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn run_chronon_stops_at_end_and_on_error() {
+        let mut vm = vm_with(&[1, END, 2]);
+        assert_eq!(vm.run_chronon(50).executed, 2);
+        assert!(!vm.can_run());
+        assert_eq!(vm.run_chronon(50).executed, 0);
+
+        let mut vm = vm_with(&[op(Instruction::Plus), 1, 2]);
+        assert_eq!(vm.run_chronon(50).executed, 1);
+        assert!(vm.error.is_some());
+    }
+
+    #[test]
+    fn run_chronon_with_zero_budget_does_nothing() {
+        let mut vm = endless_pusher();
+        assert_eq!(vm.run_chronon(0).executed, 0);
+        assert_eq!(vm.ip, 0);
     }
 
     #[test]

@@ -46,7 +46,7 @@ What already matches the VB reference (only worth keeping as building blocks):
   - Read the icon-flag bytes (22–26) and the icon block (`iconrec = 72`, `RecIconStart`, `IconZeroExists`).
   - `save_robot_file` copies the same wrong offsets. Rewrite it to match the VB writer (`MainWindow.frm:9992–9993` and the surrounding code).
 - [x] **Match file extensions case-insensitively.** All 13 sample robots are `.RWR`, but `load_sample_robots` only accepts `rwr`, so it loads nothing.
-- [ ] **Add a per-chronon instruction budget.** `Arena::step` calls `vm.execute()`, which runs until `END`. Any looping robot (that is, all of them) hangs the UI. Run `processor speed` instructions per chronon (5/10/15/30/50), stopping early on `SYNC`. Keep the VM state between chronons.
+- [x] **Add a per-chronon instruction budget.** `Arena::step` calls `vm.execute()`, which runs until `END`. Any looping robot (that is, all of them) hangs the UI. Run `processor speed` instructions per chronon (5/10/15/30/50), stopping early on `SYNC`. Keep the VM state between chronons.
 
 ## P1: RoboTalk VM, made correct (§1, §3, §4)
 
@@ -62,7 +62,7 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [ ] `DROP` on an empty stack is an underflow error
 - [ ] `PRINT` leaves the value on the stack (it currently pops it)
 - [ ] `VSTORE`/`VRECALL`: a 101-entry vector (0–100); out-of-range reads give 0
-- [ ] `SYNC` ends the robot's turn for this chronon
+- [x] `SYNC` ends the robot's turn for this chronon
 - [ ] `DEBUG`: breakpoint plus `SYNC`, only while the robot is being debugged
 - [ ] Add `MAX`, `MIN`, `DROPALL`, `NOP`, `BEEP` (a real system beep, not sound 0), `FLUSHINT`, `INTON`, `INTOFF`, `RTI`, `SETINT`, `SETPARAM`
 - [ ] A runtime error kills the robot as **buggy** and records an error message with the robot, chronon and instruction position (`ShowErrorMessage`, `MainWindow.frm:12906`)

@@ -58,6 +58,9 @@ pub struct RobotState {
     pub damage: i32,
     pub shield: i32,
     pub alive: bool,
+    /// Instructions the robot may execute per chronon (its Hardware Store
+    /// processor speed: 5, 10, 15, 30 or 50).
+    pub processor_speed: u32,
     pub vm: Vm,
 }
 
@@ -71,6 +74,7 @@ impl RobotState {
             damage: 0,
             shield: 0,
             alive: true,
+            processor_speed: u32::from(robot.hardware.processor),
             vm: Vm::new(),
         }
     }
@@ -137,7 +141,7 @@ impl Arena {
                 continue;
             }
 
-            robot.vm.execute();
+            robot.vm.run_chronon(robot.processor_speed);
 
             if let Some(err) = &robot.vm.error {
                 log::warn!("Robot {} error at chronon {}: {}", idx, self.chronon, err);
@@ -182,43 +186,9 @@ impl Arena {
         }
     }
 
+    /// Advances the battle by one chronon (used by the debugger).
     pub fn step_chronon(&mut self) {
-        if !self.running {
-            return;
-        }
-
-        self.chronon += 1;
-
-        for robot in &mut self.robots {
-            if !robot.alive {
-                continue;
-            }
-            robot.vm.running = true;
-        }
-
-        let mut all_stopped = false;
-        while !all_stopped && self.running {
-            all_stopped = true;
-            for robot in &mut self.robots {
-                if !robot.alive || robot.vm.error.is_some() {
-                    continue;
-                }
-                if robot.vm.running && robot.vm.ip < robot.vm.code.len() {
-                    robot.vm.execute();
-                    if let Some(err) = &robot.vm.error {
-                        log::warn!("Robot error at chronon {}: {}", self.chronon, err);
-                        robot.alive = false;
-                    }
-                    if robot.vm.running {
-                        all_stopped = false;
-                    }
-                }
-            }
-        }
-
-        self.update_shots();
-        self.check_collisions();
-        self.check_winner();
+        self.step();
     }
 
     fn update_shots(&mut self) {
@@ -350,11 +320,78 @@ impl Default for Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arena::vm::Instruction;
+
+    const JUMP: i16 = 20104;
+
+    fn robot(code: &[i16], processor: u8) -> Robot {
+        let mut robot = Robot::default();
+        robot.code = code.to_vec();
+        robot.hardware.processor = processor;
+        robot
+    }
 
     #[test]
     fn test_arena_creation() {
         let arena = Arena::new();
         assert_eq!(arena.robots.len(), 0);
-        assert!(arena.running == false);
+        assert!(!arena.running);
+    }
+
+    #[test]
+    fn robot_state_takes_processor_speed_from_hardware() {
+        let state = RobotState::new(&robot(&[20110], 30), 0.0, 0.0, Direction::Up);
+        assert_eq!(state.processor_speed, 30);
+    }
+
+    #[test]
+    fn looping_robots_run_one_budget_per_chronon() {
+        // 0: 1  1: 0  2: JUMP -- an endless loop, like every real robot.
+        let looping = [1, 0, JUMP];
+        let mut arena = Arena::new();
+        arena.add_robot(&robot(&looping, 10), 0);
+        arena.add_robot(&robot(&looping, 5), 1);
+        arena.start();
+
+        arena.step();
+        assert_eq!(arena.chronon, 1);
+        // 10 instructions: (1 0 JUMP) x3, 1. 5 instructions: 1 0 JUMP 1 0.
+        assert_eq!(arena.robots[0].vm.stack, vec![1, 1, 1, 1]);
+        assert_eq!(arena.robots[0].vm.ip, 1);
+        assert_eq!(arena.robots[1].vm.stack, vec![1, 1, 0]);
+        assert_eq!(arena.robots[1].vm.ip, 2);
+
+        arena.step();
+        assert_eq!(arena.chronon, 2);
+        // Each robot resumes where it stopped.
+        assert_eq!(arena.robots[0].vm.stack, vec![1, 1, 1, 1, 1, 1, 1, 0]);
+        assert_eq!(arena.robots[1].vm.stack, vec![1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn step_chronon_matches_step() {
+        let mut arena = Arena::new();
+        arena.add_robot(&robot(&[1, 0, JUMP], 15), 0);
+        arena.add_robot(&robot(&[1, 0, JUMP], 15), 1);
+        arena.start();
+        arena.step_chronon();
+        assert_eq!(arena.chronon, 1);
+        // 15 instructions = five full "1 0 JUMP" loops.
+        assert_eq!(arena.robots[0].vm.stack, vec![1; 5]);
+        assert_eq!(arena.robots[0].vm.ip, 0);
+    }
+
+    #[test]
+    fn robot_with_runtime_error_dies() {
+        let plus = Instruction::Plus.to_magic();
+        let mut arena = Arena::new();
+        arena.add_robot(&robot(&[plus], 10), 0);
+        arena.add_robot(&robot(&[1, 0, JUMP], 10), 1);
+        arena.add_robot(&robot(&[1, 0, JUMP], 10), 2);
+        arena.start();
+        arena.step();
+        assert!(!arena.robots[0].alive);
+        assert!(arena.robots[1].alive && arena.robots[2].alive);
+        assert!(arena.running);
     }
 }
