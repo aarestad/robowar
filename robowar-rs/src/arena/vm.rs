@@ -346,6 +346,9 @@ pub struct Vm {
     pub running: bool,
     pub error: Option<String>,
     pub action: VmAction,
+    /// Set by a branch that changed `ip`, so the fetch loop does not also
+    /// advance past the branch target.
+    jumped: bool,
 }
 
 impl Vm {
@@ -359,6 +362,7 @@ impl Vm {
             running: true,
             error: None,
             action: VmAction::default(),
+            jumped: false,
         }
     }
 
@@ -394,20 +398,24 @@ impl Vm {
         }
 
         let instr = self.code[self.ip];
+        self.jumped = false;
         self.execute_instruction(instr);
 
-        if self.ip < self.code.len() && self.error.is_none() && self.running {
-            self.ip += 1;
-            return true;
+        if self.error.is_some() || !self.running {
+            return false;
         }
-        false
+        if !self.jumped {
+            self.ip += 1;
+        }
+        self.ip < self.code.len()
     }
 
     pub fn execute(&mut self) {
         while self.running && self.ip < self.code.len() && self.error.is_none() {
             let instr = self.code[self.ip];
+            self.jumped = false;
             self.execute_instruction(instr);
-            if self.ip < self.code.len() && self.error.is_none() {
+            if self.error.is_none() && !self.jumped {
                 self.ip += 1;
             }
         }
@@ -559,6 +567,7 @@ impl Vm {
                     if let Some(addr) = self.pop() {
                         if addr >= 0 && (addr as usize) < 5000 {
                             self.ip = addr as usize;
+                            self.jumped = true;
                         } else {
                             self.error = Some("Jump destination out of bounds".to_string());
                         }
@@ -571,6 +580,7 @@ impl Vm {
                         if addr >= 0 && (addr as usize) < 5000 {
                             self.call_stack.push(self.ip);
                             self.ip = addr as usize;
+                            self.jumped = true;
                         } else {
                             self.error = Some("Call destination out of bounds".to_string());
                         }
@@ -583,6 +593,7 @@ impl Vm {
                         if cond != 0 {
                             if addr >= 0 && (addr as usize) < 5000 {
                                 self.ip = addr as usize;
+                                self.jumped = true;
                             } else {
                                 self.error = Some("Jump destination out of bounds".to_string());
                             }
@@ -596,6 +607,7 @@ impl Vm {
                         if cond == 0 {
                             if addr >= 0 && (addr as usize) < 5000 {
                                 self.ip = addr as usize;
+                                self.jumped = true;
                             } else {
                                 self.error = Some("Jump destination out of bounds".to_string());
                             }
@@ -609,6 +621,7 @@ impl Vm {
                         if cond > 0 {
                             if addr >= 0 && (addr as usize) < 5000 {
                                 self.ip = addr as usize;
+                                self.jumped = true;
                             } else {
                                 self.error = Some("Jump destination out of bounds".to_string());
                             }
@@ -622,6 +635,7 @@ impl Vm {
                         if cond >= 0 {
                             if addr >= 0 && (addr as usize) < 5000 {
                                 self.ip = addr as usize;
+                                self.jumped = true;
                             } else {
                                 self.error = Some("Jump destination out of bounds".to_string());
                             }
@@ -1077,6 +1091,69 @@ mod tests {
                 "{magic}"
             );
         }
+    }
+
+    /// Index of `JUMP`'s target in the branch tests below.
+    const TARGET: i16 = 4;
+
+    #[test]
+    fn jump_lands_on_its_target() {
+        // 0: 4  1: JUMP  2: 111  3: 222  4: 333  5: END
+        let vm = run(&[TARGET, op(Instruction::Jump), 111, 222, 333]);
+        assert_eq!(vm.stack, vec![333]);
+    }
+
+    #[test]
+    fn taken_conditional_branches_land_on_their_target() {
+        // 0: cond  1: 4  2: branch  3: 111  4: 333  5: END
+        for (branch, cond) in [
+            (Instruction::If, 1),
+            (Instruction::Ife, 0),
+            (Instruction::Ifg, 1),
+            (Instruction::Ifeg, 0),
+        ] {
+            let vm = run(&[cond, TARGET, op(branch), 111, 333]);
+            assert_eq!(vm.stack, vec![333], "{branch:?}");
+        }
+    }
+
+    #[test]
+    fn untaken_branch_continues_with_next_instruction() {
+        let vm = run(&[0, TARGET, op(Instruction::If), 111, 333]);
+        assert_eq!(vm.stack, vec![111, 333]);
+    }
+
+    #[test]
+    fn call_lands_on_its_target() {
+        let vm = run(&[3, op(Instruction::Call), 111, 333]);
+        assert_eq!(vm.stack, vec![333]);
+    }
+
+    #[test]
+    fn step_instruction_stops_on_branch_target() {
+        // 0: 0  1: JUMP -- an endless loop back to the start.
+        let mut vm = Vm::new();
+        vm.code = vec![0, op(Instruction::Jump)];
+        assert!(vm.step_instruction());
+        assert_eq!(vm.ip, 1);
+        assert!(vm.step_instruction());
+        assert_eq!(vm.ip, 0);
+        assert!(vm.stack.is_empty());
+    }
+
+    #[test]
+    fn step_instruction_reports_end_of_code() {
+        let mut vm = Vm::new();
+        vm.code = vec![1, 2];
+        assert!(vm.step_instruction());
+        assert!(!vm.step_instruction());
+        assert_eq!(vm.stack, vec![1, 2]);
+    }
+
+    #[test]
+    fn jump_out_of_bounds_is_an_error() {
+        assert!(run(&[5000, op(Instruction::Jump)]).error.is_some());
+        assert!(run(&[-1, op(Instruction::Jump)]).error.is_some());
     }
 
     #[test]
