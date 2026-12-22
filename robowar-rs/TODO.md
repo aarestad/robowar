@@ -69,17 +69,21 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [x] A runtime error kills the robot as **buggy** and records an error message with the robot, chronon and instruction position (`ShowErrorMessage`, `MainWindow.frm:12906`). Reaching `END` is one of these errors ("End of code reached"), as in VB
 
 ### Registers (all of §4)
-- [ ] Replace `variables: HashMap<i32,i32>` with a typed register file. `STORE`/`RECALL` dispatch on the register opcode
-- [ ] Read-only registers raise `BuggyStore` when written to
-- [ ] A–Z user variables
-- [ ] Movement: `SPEEDX`/`SPEEDY` (±20, 2 energy per unit of change), `MOVEX`/`MOVEY` (2 energy per pixel), `X`, `Y`
-- [ ] Turret and sensors: `AIM`, `LOOK`, `SCAN`, `RANGE`, `RADAR` (40° cone), `DOPPLER`, `WALL`, `COLLISION`, `FRIEND`, `NEAREST`
-- [ ] Status: `ENERGY`, `DAMAGE`, `SHIELD` (1 energy per point, refunded when lowered, cap 150), `CHRONON`, `RANDOM` (0–359), `ID`, `KILLS`, `ROBOTS`, `TEAMMATES`
-- [ ] Weapons written through registers: `FIRE`, `BULLET`, `MISSILE`, `NUKE`, `HELLBORE`, `STUNNER`, `MINE`, `LASER`, `DRONE`, `MEGANUKE` (see P2)
-- [ ] Team: `CHANNEL` (1–10, otherwise `BuggyChannel`), `SIGNAL` (per team, per channel)
+- [x] Replace `variables: HashMap<i32,i32>` with a typed register file. `STORE`/`RECALL` dispatch on the register opcode. A–Z live in the VM; every other register goes through the `RobotIo` trait (`arena/registers.rs`), which the engine implements
+- [x] Read-only registers raise `BuggyStore` when written to; write-only ones raise `BuggyRecall` when read (the lists match VB's `STORE`/`RECALL` cases)
+- [x] A–Z user variables
+- [x] Movement: `SPEEDX`/`SPEEDY` (±20, 2 energy per unit of change), `MOVEX`/`MOVEY` (2 energy per pixel, clamped to the arena; no move after firing unless Move and Shoot is allowed), `X`, `Y`
+- [x] Turret: `AIM`, `LOOK`, `SCAN` (wrapped into 0–359 with VB's quirk that −360 gives 360). The RANGE/RADAR interrupts they trigger mid-chronon are under Interrupts
+- [ ] Sensors (need the arena): `RANGE`, `RADAR` (40° cone), `DOPPLER`, `WALL`, `COLLISION`, `FRIEND`, `NEAREST`
+- [x] Status kept by the robot: `ENERGY`, `DAMAGE`, `SHIELD` (1 energy per point, refunded when lowered up to max energy, cap 150, negative ignored), `CHRONON`, `ID`, `KILLS`
+- [ ] Status that needs the arena: `RANDOM` (VB gives `Round(360 * Rnd)`, so 0–360, recorded for Repeat Battle), `ROBOTS`, `TEAMMATES`
+- [ ] Weapons written through registers: `FIRE`, `BULLET`, `MISSILE`, `NUKE`, `HELLBORE`, `STUNNER`, `MINE`, `LASER`, `DRONE`, `MEGANUKE` (see P2). Firing must set `Registers::fired`
+- [x] Team: `CHANNEL` (1–10, otherwise `BuggyChannel`)
+- [ ] Team: `SIGNAL` (per team, per channel; storing queues teammates' SIGNAL interrupts)
 - [ ] `PROBE` plus its probe selector (DAMAGE, ENERGY, SHIELD, ID, TEAMMATES, AIM, LOOK, SCAN)
-- [ ] `HISTORY` plus its selector (1–11 engine-written, 12–30 reserved, 31–50 user-writable)
-- [ ] `TOP`/`BOT`/`LEFT`/`RIGHT` (interrupt-only)
+- [x] `HISTORY` read/write through `history_param` (31–50 user-writable, out-of-range index crashes like VB)
+- [ ] `HISTORY`: the selector set by SETPARAM, and reading the backup record during Repeat Battle
+- [x] `TOP`/`BOT`/`LEFT`/`RIGHT` (interrupt-only: neither STORE nor RECALL accepts them)
 
 ### Interrupts (§6)
 - [ ] Interrupt handlers and parameters for COLLISION, WALL, DAMAGE (150), SHIELD (25), TOP (20), BOTTOM (280), LEFT (20), RIGHT (280), RADAR (600), RANGE (600), TEAMMATES (5), ROBOTS (6), SIGNAL (0), CHRONON (0)
@@ -91,7 +95,7 @@ What already matches the VB reference (only worth keeping as building blocks):
 
 ## P2: Battle engine (§1, §5)
 
-- [ ] Robot state: position, speed, aim, look, scan, energy, damage, shield, stasis, team, kills, alive/death cause. Replace the four-way `Direction` enum with a 0–359 aim angle
+- [ ] Robot state: position, speed, aim, look, scan, energy, damage, shield, stasis, team, kills, alive/death cause. Replace the four-way `Direction` enum with a 0–359 aim angle. Fold `RobotState`'s own x/y/energy/damage/shield into `Registers`, which RoboTalk already uses
 - [ ] Random start placement (`MasterPlace2..6`), up to **6** robots (the main window currently caps at 4)
 - [ ] Each chronon: run interrupts, run VM budgets, apply movement, update projectiles, resolve hits and collisions, apply regeneration and decay, check for the end of the battle
 - [ ] Energy regenerates +2 per chronon up to max; negative energy freezes the robot; optional death below −200 (overloading)

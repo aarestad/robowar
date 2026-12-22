@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use super::registers::RobotIo;
 
 /// A RoboTalk register (operand). In compiled code a register appears as its
 /// "quoted" opcode (e.g. `AIM'` = 20330); `STORE`, `RECALL`, `SETINT`,
@@ -131,6 +131,81 @@ impl Register {
                 .map(|(m, _)| *m)
                 .expect("every named register has an opcode"),
         }
+    }
+}
+
+impl Register {
+    /// Whether `STORE` accepts the register. Storing to any other register
+    /// is the *Illegal 'STORE' parameter* error (`BuggyStore`).
+    pub fn is_writable(&self) -> bool {
+        use Register::*;
+        matches!(
+            self,
+            Var(_)
+                | Aim
+                | Look
+                | Scan
+                | SpeedX
+                | SpeedY
+                | MoveX
+                | MoveY
+                | Shield
+                | Fire
+                | Bullet
+                | Missile
+                | Nuke
+                | MegaNuke
+                | Hellbore
+                | Stunner
+                | Mine
+                | Laser
+                | Drone
+                | History
+                | Signal
+                | Channel
+        )
+    }
+
+    /// Whether `RECALL` accepts the register. Recalling any other register
+    /// is the *Variable not provided* error (`BuggyRecall`).
+    pub fn is_readable(&self) -> bool {
+        use Register::*;
+        matches!(
+            self,
+            Var(_)
+                | X
+                | Y
+                | Aim
+                | Look
+                | Scan
+                | SpeedX
+                | SpeedY
+                | Range
+                | Radar
+                | Doppler
+                | Nearest
+                | Wall
+                | Collision
+                | Friend
+                | Energy
+                | Shield
+                | Damage
+                | Chronon
+                | Random
+                | Id
+                | Kills
+                | Robots
+                | Teammates
+                | Probe
+                | History
+                | Signal
+                | Channel
+        )
+    }
+
+    /// The register a stack value names, if any.
+    pub fn from_operand(value: i32) -> Option<Self> {
+        i16::try_from(value).ok().and_then(Self::from_magic)
     }
 }
 
@@ -406,8 +481,17 @@ pub enum VmErrorKind {
     /// A VB runtime error with no message of its own (for example
     /// `ARCSIN` of a value above 1). VB reports these as a bug in the game.
     Internal,
-    /// An instruction this implementation does not support yet.
-    NotImplemented,
+    /// `STORE` to something that is not a writable register (`BuggyStore`).
+    /// Holds the operand.
+    IllegalStore(i32),
+    /// `RECALL` of something that is not a readable register
+    /// (`BuggyRecall`).
+    VariableNotProvided,
+    /// CHANNEL set outside 1–10 (`BuggyChannel`).
+    InvalidChannel,
+    /// An instruction or register this implementation does not support yet.
+    /// Holds its opcode.
+    NotImplemented(i16),
 }
 
 /// A runtime error, with the instruction that caused it.
@@ -438,7 +522,17 @@ impl std::fmt::Display for VmError {
             VmErrorKind::Internal => {
                 write!(f, "Bug in the game. Please report this bug. {name}")
             }
-            VmErrorKind::NotImplemented => write!(f, "{name} is not implemented yet"),
+            VmErrorKind::IllegalStore(operand) => {
+                let operand = i16::try_from(operand).map_or(operand.to_string(), opcode_name);
+                write!(f, "Illegal 'STORE' parameter {operand}")
+            }
+            VmErrorKind::VariableNotProvided => write!(f, "Variable not provided RECALL"),
+            VmErrorKind::InvalidChannel => {
+                write!(f, "Invalid channel (Channels ranges from 1 to 10)")
+            }
+            VmErrorKind::NotImplemented(opcode) => {
+                write!(f, "{} is not implemented yet", opcode_name(opcode))
+            }
         }
     }
 }
@@ -465,7 +559,9 @@ pub struct VmAction {
 pub struct Vm {
     pub code: Vec<i16>,
     pub stack: Vec<i32>,
-    pub variables: HashMap<i32, i32>,
+    /// User variables A–Z, by letter index. The X and Y slots are unused:
+    /// X' and Y' are the robot's position.
+    pub variables: [i32; 26],
     /// The `VSTORE` / `VRECALL` vector, indices 0..=100.
     pub vector: [i32; VECTOR_MAX as usize + 1],
     /// Whether interrupts are enabled (`INTON` / `INTOFF`). Off at the start
@@ -578,7 +674,7 @@ impl Vm {
         Self {
             code: Vec::new(),
             stack: Vec::with_capacity(STACK_SIZE),
-            variables: HashMap::new(),
+            variables: [0; 26],
             vector: [0; VECTOR_MAX as usize + 1],
             interrupts_enabled: false,
             interrupt_queue: Vec::new(),
@@ -633,12 +729,12 @@ impl Vm {
 
     /// Fetches and executes the instruction at `ip`, then advances `ip`
     /// unless the instruction branched. Returns the opcode executed.
-    fn fetch_execute(&mut self) -> i16 {
+    fn fetch_execute(&mut self, io: &mut dyn RobotIo) -> i16 {
         // Running off the end of the code acts like reaching END.
         let magic = self.code.get(self.ip).copied().unwrap_or(END);
         self.jumped = false;
         self.synced = false;
-        match self.execute_instruction(magic) {
+        match self.execute_instruction(magic, io) {
             Ok(()) => {
                 if !self.jumped {
                     self.ip += 1;
@@ -651,11 +747,11 @@ impl Vm {
 
     /// Executes a single instruction, ignoring the chronon budget (for the
     /// debugger). Returns whether the VM can keep running.
-    pub fn step_instruction(&mut self) -> bool {
+    pub fn step_instruction(&mut self, io: &mut dyn RobotIo) -> bool {
         if !self.can_run() {
             return false;
         }
-        self.fetch_execute();
+        self.fetch_execute(io);
         self.can_run()
     }
 
@@ -663,13 +759,13 @@ impl Vm {
     /// processor speed), not counting free ones. Stops early on `SYNC` or an
     /// error (`END` is one). The VM keeps its state, so the next call
     /// resumes where this one stopped.
-    pub fn run_chronon(&mut self, budget: u32) -> ChrononRun {
+    pub fn run_chronon(&mut self, budget: u32, io: &mut dyn RobotIo) -> ChrononRun {
         let mut run = ChrononRun {
             executed: 0,
             charged: 0,
         };
         while run.charged < budget && self.can_run() {
-            let magic = self.fetch_execute();
+            let magic = self.fetch_execute(io);
             run.executed += 1;
             let free = Instruction::from_magic(magic).is_some_and(|i| i.is_free());
             if !free {
@@ -741,7 +837,7 @@ impl Vm {
         self.ip as i32 + 1
     }
 
-    fn execute_instruction(&mut self, magic: i16) -> Exec {
+    fn execute_instruction(&mut self, magic: i16, io: &mut dyn RobotIo) -> Exec {
         let Some(instr) = Instruction::from_magic(magic) else {
             if (MIN_NUMBER..=MAX_NUMBER).contains(&magic) {
                 return self.push_value(magic as i32);
@@ -960,13 +1056,31 @@ impl Vm {
                 self.jump_to(target);
             }
 
+            // STORE: value register ->
             Instruction::Store => {
-                let (value, addr) = self.pop2()?;
-                self.variables.insert(addr, value);
+                self.need(2)?;
+                let len = self.stack.len();
+                let (value, operand) = (self.stack[len - 2], self.stack[len - 1]);
+                let reg = Register::from_operand(operand)
+                    .filter(Register::is_writable)
+                    .ok_or(VmErrorKind::IllegalStore(operand))?;
+                match reg {
+                    Register::Var(n) => self.variables[usize::from(n)] = value,
+                    _ => io.store(reg, value)?,
+                }
+                self.stack.truncate(len - 2);
             }
+            // RECALL: register -> value
             Instruction::Recall => {
-                let addr = self.pop1()?;
-                self.push_value(*self.variables.get(&addr).unwrap_or(&0))?;
+                let operand = self.peek().ok_or(VmErrorKind::StackUnderflow)?;
+                let reg = Register::from_operand(operand)
+                    .filter(Register::is_readable)
+                    .ok_or(VmErrorKind::VariableNotProvided)?;
+                let value = match reg {
+                    Register::Var(n) => self.variables[usize::from(n)],
+                    _ => io.recall(reg)?,
+                };
+                *self.stack.last_mut().unwrap() = value;
             }
             // VSTORE: value index -> ; an index outside 0..=100 is ignored.
             Instruction::VStore => {
@@ -1019,7 +1133,7 @@ impl Vm {
             }
             Instruction::FlushInt => self.interrupt_queue.clear(),
             Instruction::SetInt | Instruction::SetParam => {
-                return Err(VmErrorKind::NotImplemented);
+                return Err(VmErrorKind::NotImplemented(magic));
             }
 
             Instruction::Beep => self.action.beep = true,
@@ -1046,6 +1160,7 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arena::registers::Registers;
 
     const END: i16 = 20110;
 
@@ -1055,7 +1170,7 @@ mod tests {
         vm.code = code.to_vec();
         vm.code.push(END);
         for _ in 0..10_000 {
-            if !vm.step_instruction() {
+            if !vm.step_instruction(&mut Registers::default()) {
                 return vm;
             }
         }
@@ -1097,7 +1212,7 @@ mod tests {
     fn test_vm_basic_math() {
         let mut vm = Vm::new();
         vm.stack = vec![3, 5];
-        vm.execute_instruction(Instruction::Plus.to_magic())
+        vm.execute_instruction(Instruction::Plus.to_magic(), &mut Registers::default())
             .unwrap();
         assert_eq!(vm.stack.last(), Some(&8));
     }
@@ -1144,7 +1259,8 @@ mod tests {
     fn abs_and_chs() {
         let mut vm = Vm::new();
         vm.stack = vec![-8];
-        vm.execute_instruction(op(Instruction::Abs)).unwrap();
+        vm.execute_instruction(op(Instruction::Abs), &mut Registers::default())
+            .unwrap();
         assert_eq!(vm.stack, vec![8]);
         assert_eq!(run(&[3, op(Instruction::Chs)]).stack, vec![-3]);
     }
@@ -1173,7 +1289,7 @@ mod tests {
     #[test]
     fn running_off_the_end_of_the_code_is_end_of_code() {
         let mut vm = vm_with(&[1]);
-        vm.run_chronon(50);
+        vm.run_chronon(50, &mut Registers::default());
         assert_eq!(vm.error.unwrap().kind, VmErrorKind::EndOfCode);
     }
 
@@ -1395,7 +1511,8 @@ mod tests {
         assert_eq!(run(&[10, 3, 20115]).stack, vec![1]);
         let mut vm = Vm::new();
         vm.stack = vec![-69, 360];
-        vm.execute_instruction(20115).unwrap();
+        vm.execute_instruction(20115, &mut Registers::default())
+            .unwrap();
         assert_eq!(vm.stack, vec![-69]);
     }
 
@@ -1475,9 +1592,9 @@ mod tests {
         // 0: 0  1: JUMP -- an endless loop back to the start.
         let mut vm = Vm::new();
         vm.code = vec![0, op(Instruction::Jump)];
-        assert!(vm.step_instruction());
+        assert!(vm.step_instruction(&mut Registers::default()));
         assert_eq!(vm.ip, 1);
-        assert!(vm.step_instruction());
+        assert!(vm.step_instruction(&mut Registers::default()));
         assert_eq!(vm.ip, 0);
         assert!(vm.stack.is_empty());
     }
@@ -1486,10 +1603,10 @@ mod tests {
     fn step_instruction_reports_end_of_code() {
         let mut vm = Vm::new();
         vm.code = vec![1, 2];
-        assert!(vm.step_instruction());
-        assert!(vm.step_instruction());
+        assert!(vm.step_instruction(&mut Registers::default()));
+        assert!(vm.step_instruction(&mut Registers::default()));
         // The next step runs off the end, which acts like END.
-        assert!(!vm.step_instruction());
+        assert!(!vm.step_instruction(&mut Registers::default()));
         assert_eq!(vm.stack, vec![1, 2]);
         assert_eq!(vm.error.unwrap().kind, VmErrorKind::EndOfCode);
     }
@@ -1514,7 +1631,7 @@ mod tests {
     #[test]
     fn run_chronon_stops_at_the_budget() {
         let mut vm = endless_pusher();
-        let run = vm.run_chronon(10);
+        let run = vm.run_chronon(10, &mut Registers::default());
         assert_eq!(
             run,
             ChrononRun {
@@ -1530,8 +1647,8 @@ mod tests {
     #[test]
     fn run_chronon_resumes_where_it_stopped() {
         let mut vm = endless_pusher();
-        vm.run_chronon(10);
-        vm.run_chronon(5);
+        vm.run_chronon(10, &mut Registers::default());
+        vm.run_chronon(5, &mut Registers::default());
         // Resumes at ip 1: 0 JUMP | 1 0 JUMP -> one more 1, back at ip 0.
         assert_eq!(vm.stack, vec![1; 5]);
         assert_eq!(vm.ip, 0);
@@ -1541,7 +1658,10 @@ mod tests {
     fn processor_speeds_give_matching_budgets() {
         for speed in [5, 10, 15, 30, 50] {
             let mut vm = endless_pusher();
-            assert_eq!(vm.run_chronon(speed).charged, speed);
+            assert_eq!(
+                vm.run_chronon(speed, &mut Registers::default()).charged,
+                speed
+            );
         }
     }
 
@@ -1558,7 +1678,7 @@ mod tests {
             8,
             9,
         ]);
-        let run = vm.run_chronon(2);
+        let run = vm.run_chronon(2, &mut Registers::default());
         assert_eq!(
             run,
             ChrononRun {
@@ -1575,7 +1695,7 @@ mod tests {
     fn sync_ends_the_chronon_and_resumes_after_it() {
         // 1 SYNC 2 3
         let mut vm = vm_with(&[1, op(Instruction::Sync), 2, 3]);
-        let run = vm.run_chronon(50);
+        let run = vm.run_chronon(50, &mut Registers::default());
         assert_eq!(
             run,
             ChrononRun {
@@ -1586,26 +1706,26 @@ mod tests {
         assert_eq!(vm.stack, vec![1]);
         assert_eq!(vm.ip, 2);
 
-        vm.run_chronon(50);
+        vm.run_chronon(50, &mut Registers::default());
         assert_eq!(vm.stack, vec![1, 2, 3]);
     }
 
     #[test]
     fn run_chronon_stops_at_end_and_on_error() {
         let mut vm = vm_with(&[1, END, 2]);
-        assert_eq!(vm.run_chronon(50).executed, 2);
+        assert_eq!(vm.run_chronon(50, &mut Registers::default()).executed, 2);
         assert!(!vm.can_run());
-        assert_eq!(vm.run_chronon(50).executed, 0);
+        assert_eq!(vm.run_chronon(50, &mut Registers::default()).executed, 0);
 
         let mut vm = vm_with(&[op(Instruction::Plus), 1, 2]);
-        assert_eq!(vm.run_chronon(50).executed, 1);
+        assert_eq!(vm.run_chronon(50, &mut Registers::default()).executed, 1);
         assert_eq!(vm.error.unwrap().kind, VmErrorKind::StackUnderflow);
     }
 
     #[test]
     fn run_chronon_with_zero_budget_does_nothing() {
         let mut vm = endless_pusher();
-        assert_eq!(vm.run_chronon(0).executed, 0);
+        assert_eq!(vm.run_chronon(0, &mut Registers::default()).executed, 0);
         assert_eq!(vm.ip, 0);
     }
 
@@ -1898,14 +2018,14 @@ mod tests {
     fn debug_is_a_breakpoint_only_while_debugging() {
         // DEBUG 1 2
         let mut vm = vm_with(&[op(I::Debug), 1, 2]);
-        vm.run_chronon(50);
+        vm.run_chronon(50, &mut Registers::default());
         assert!(vm.action.debug_requested);
         assert!(!vm.action.breakpoint);
         assert_eq!(vm.stack, vec![1, 2]);
 
         let mut vm = vm_with(&[op(I::Debug), 1, 2]);
         vm.debugging = true;
-        let run = vm.run_chronon(50);
+        let run = vm.run_chronon(50, &mut Registers::default());
         assert!(vm.action.breakpoint);
         assert_eq!(
             run,
@@ -1921,9 +2041,9 @@ mod tests {
     fn inton_and_intoff_toggle_interrupts() {
         let mut vm = vm_with(&[op(I::IntOn), op(I::IntOff), op(I::IntOn), 1]);
         assert!(!vm.interrupts_enabled);
-        vm.step_instruction();
+        vm.step_instruction(&mut Registers::default());
         assert!(vm.interrupts_enabled);
-        vm.step_instruction();
+        vm.step_instruction(&mut Registers::default());
         assert!(!vm.interrupts_enabled);
     }
 
@@ -1932,7 +2052,7 @@ mod tests {
         // 0: INTON  1: 111  2: (handler) 222
         let mut vm = vm_with(&[op(I::IntOn), 111, 222]);
         vm.interrupt_queue = vec![2];
-        vm.step_instruction();
+        vm.step_instruction(&mut Registers::default());
         assert_eq!(vm.ip, 2);
         assert_eq!(vm.stack, vec![1]);
         assert!(!vm.interrupts_enabled);
@@ -1943,7 +2063,7 @@ mod tests {
     fn rti_returns_or_chains_to_the_next_interrupt() {
         // 0: 3  1: RTI  2: 111  3: 222
         let mut vm = vm_with(&[3, op(I::Rti), 111, 222]);
-        vm.run_chronon(2);
+        vm.run_chronon(2, &mut Registers::default());
         assert_eq!(vm.ip, 3);
         assert!(vm.stack.is_empty());
         assert!(vm.interrupts_enabled);
@@ -1952,7 +2072,7 @@ mod tests {
         // the return address for it.
         let mut vm = vm_with(&[3, op(I::Rti), 111, 222]);
         vm.interrupt_queue = vec![2];
-        vm.run_chronon(2);
+        vm.run_chronon(2, &mut Registers::default());
         assert_eq!(vm.ip, 2);
         assert_eq!(vm.stack, vec![3]);
         assert!(!vm.interrupts_enabled);
@@ -1968,7 +2088,7 @@ mod tests {
     fn flushint_empties_the_queue() {
         let mut vm = vm_with(&[op(I::FlushInt), 1]);
         vm.interrupt_queue = vec![1, 2, 3];
-        vm.step_instruction();
+        vm.step_instruction(&mut Registers::default());
         assert!(vm.interrupt_queue.is_empty());
     }
 
@@ -1992,7 +2112,7 @@ mod tests {
     #[test]
     fn reset_clears_battle_state_but_keeps_code() {
         let mut vm = vm_with(&[1, 2, 3, 0, op(I::VStore)]);
-        vm.run_chronon(50);
+        vm.run_chronon(50, &mut Registers::default());
         vm.interrupts_enabled = true;
         vm.reset();
         assert_eq!(vm.code.len(), 5);
@@ -2012,5 +2132,210 @@ mod tests {
         assert_eq!(opcode_name(20368), "MEGANUKE'");
         assert_eq!(opcode_name(20159), "DROPALL");
         assert_eq!(opcode_name(-12), "-12");
+    }
+
+    // ---- Registers: STORE / RECALL dispatch ----
+
+    fn reg(r: Register) -> i16 {
+        r.to_magic()
+    }
+
+    /// Runs `code` with the given registers until it stops.
+    fn run_with(code: &[i16], regs: &mut Registers) -> Vm {
+        let mut vm = vm_with(code);
+        vm.code.push(END);
+        while vm.step_instruction(regs) {}
+        vm
+    }
+
+    #[test]
+    fn all_26_variables_are_separate() {
+        let mut code = Vec::new();
+        for (i, magic) in (20300..=20325).enumerate() {
+            if magic == 20323 || magic == 20324 {
+                continue; // X' and Y'
+            }
+            code.extend([i as i16, magic, op(I::Store)]);
+        }
+        code.extend([
+            20300,
+            op(I::Recall),
+            20322,
+            op(I::Recall),
+            20325,
+            op(I::Recall),
+        ]);
+        let vm = run(&code);
+        // A = 0, W = 22, Z = 25.
+        assert_eq!(vm.stack, vec![0, 22, 25]);
+    }
+
+    #[test]
+    fn store_and_recall_reach_the_robot() {
+        let mut regs = Registers {
+            energy: 100,
+            max_energy: 100,
+            ..Registers::default()
+        };
+        // 90 AIM' STORE  20 SHIELD' STORE  AIM' RECALL  ENERGY' RECALL
+        let code = [
+            90,
+            reg(Register::Aim),
+            op(I::Store),
+            20,
+            reg(Register::Shield),
+            op(I::Store),
+            reg(Register::Aim),
+            op(I::Recall),
+            reg(Register::Energy),
+            op(I::Recall),
+        ];
+        let vm = run_with(&code, &mut regs);
+        assert_eq!(vm.error.unwrap().kind, VmErrorKind::EndOfCode);
+        assert_eq!(vm.stack, vec![90, 80]);
+        assert_eq!((regs.aim, regs.shield), (90, 20));
+    }
+
+    #[test]
+    fn storing_to_a_read_only_register_is_illegal() {
+        for r in [
+            Register::X,
+            Register::Y,
+            Register::Energy,
+            Register::Damage,
+            Register::Range,
+            Register::Chronon,
+            Register::Top,
+        ] {
+            let error = crash(&[5, reg(r), op(I::Store)]);
+            assert_eq!(
+                error.kind,
+                VmErrorKind::IllegalStore(i32::from(reg(r))),
+                "{r:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!("Illegal 'STORE' parameter {}", r.name())
+            );
+        }
+        // A plain number is not a register either.
+        let error = crash(&[5, 12, op(I::Store)]);
+        assert_eq!(error.to_string(), "Illegal 'STORE' parameter 12");
+    }
+
+    #[test]
+    fn failed_store_leaves_the_stack_alone() {
+        let vm = run_to_stop(&[5, reg(Register::X), op(I::Store)]);
+        assert_eq!(vm.stack, vec![5, i32::from(reg(Register::X))]);
+        assert_eq!(
+            crash_kind(&[reg(Register::Aim), op(I::Store)]),
+            VmErrorKind::StackUnderflow
+        );
+    }
+
+    #[test]
+    fn recalling_a_write_only_register_is_an_error() {
+        for r in [
+            Register::Fire,
+            Register::Missile,
+            Register::MoveX,
+            Register::Left,
+            Register::Bot,
+        ] {
+            let error = crash(&[reg(r), op(I::Recall)]);
+            assert_eq!(error.kind, VmErrorKind::VariableNotProvided, "{r:?}");
+            assert_eq!(error.to_string(), "Variable not provided RECALL");
+        }
+        assert_eq!(
+            crash_kind(&[7, op(I::Recall)]),
+            VmErrorKind::VariableNotProvided
+        );
+        assert_eq!(crash_kind(&[op(I::Recall)]), VmErrorKind::StackUnderflow);
+    }
+
+    #[test]
+    fn register_errors_from_the_robot_crash_the_vm() {
+        let error = crash(&[0, reg(Register::Channel), op(I::Store)]);
+        assert_eq!(error.kind, VmErrorKind::InvalidChannel);
+        assert_eq!(
+            error.to_string(),
+            "Invalid channel (Channels ranges from 1 to 10)"
+        );
+        let error = crash(&[reg(Register::Radar), op(I::Recall)]);
+        assert_eq!(error.to_string(), "RADAR' is not implemented yet");
+    }
+
+    #[test]
+    fn read_and_write_lists_match_vb() {
+        // From the STORE and RECALL cases in Combat().
+        let writable = [
+            "AIM'",
+            "SPEEDX'",
+            "SPEEDY'",
+            "MISSILE'",
+            "FIRE'",
+            "SHIELD'",
+            "STUNNER'",
+            "MOVEX'",
+            "MOVEY'",
+            "HELLBORE'",
+            "LOOK'",
+            "BULLET'",
+            "NUKE'",
+            "MEGANUKE'",
+            "MINE'",
+            "LASER'",
+            "DRONE'",
+            "SCAN'",
+            "HISTORY'",
+            "SIGNAL'",
+            "CHANNEL'",
+        ];
+        let readable = [
+            "RANGE'",
+            "AIM'",
+            "X'",
+            "Y'",
+            "RADAR'",
+            "SPEEDX'",
+            "SPEEDY'",
+            "ENERGY'",
+            "SHIELD'",
+            "LOOK'",
+            "DOPPLER'",
+            "NEAREST'",
+            "ROBOTS'",
+            "CHRONON'",
+            "COLLISION'",
+            "PROBE'",
+            "WALL'",
+            "DAMAGE'",
+            "RANDOM'",
+            "SCAN'",
+            "ID'",
+            "HISTORY'",
+            "KILLS'",
+            "SIGNAL'",
+            "FRIEND'",
+            "CHANNEL'",
+            "TEAMMATES'",
+        ];
+        for magic in 20300..=20368 {
+            let Some(r) = Register::from_magic(magic) else {
+                continue;
+            };
+            let name = r.name();
+            let var = matches!(r, Register::Var(_));
+            assert_eq!(
+                r.is_writable(),
+                var || writable.contains(&name.as_str()),
+                "{name}"
+            );
+            assert_eq!(
+                r.is_readable(),
+                var || readable.contains(&name.as_str()),
+                "{name}"
+            );
+        }
     }
 }

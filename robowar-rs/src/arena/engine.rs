@@ -1,4 +1,5 @@
-use super::robot::Robot;
+use super::registers::Registers;
+use super::robot::{Robot, RobotHardware};
 use super::vm::{Vm, VmError};
 use std::collections::VecDeque;
 
@@ -62,6 +63,11 @@ pub struct RobotState {
     /// processor speed: 5, 10, 15, 30 or 50).
     pub processor_speed: u32,
     pub vm: Vm,
+    /// The robot's registers, as RoboTalk sees them. (The engine's own
+    /// fields above still duplicate some of this; P2 folds them together.)
+    pub registers: Registers,
+    /// The robot's Hardware Store choices, to reset its registers with.
+    pub hardware: RobotHardware,
     /// Set when the robot crashed ("buggy" in RoboWar 5).
     pub bug: Option<BugReport>,
 }
@@ -98,8 +104,21 @@ impl RobotState {
             alive: true,
             processor_speed: u32::from(robot.hardware.processor),
             vm: Vm::new(),
+            registers: Registers::for_robot(&robot.hardware, 0),
+            hardware: robot.hardware.clone(),
             bug: None,
         }
+    }
+}
+
+impl RobotState {
+    /// Puts the robot's registers back to their start-of-battle values.
+    fn reset_registers(&mut self, id: usize) {
+        self.registers = Registers {
+            x: self.x as i32,
+            y: self.y as i32,
+            ..Registers::for_robot(&self.hardware, id as i32)
+        };
     }
 }
 
@@ -137,6 +156,7 @@ impl Arena {
 
         let mut state = RobotState::new(robot, x, y, dir);
         state.vm.code = robot.code.clone();
+        state.reset_registers(self.robots.len());
         self.robots.push(state);
     }
 
@@ -146,8 +166,9 @@ impl Arena {
         self.winner = None;
         self.shots.clear();
 
-        for robot in &mut self.robots {
+        for (idx, robot) in self.robots.iter_mut().enumerate() {
             robot.vm.reset();
+            robot.reset_registers(idx);
             robot.alive = true;
             robot.bug = None;
         }
@@ -165,7 +186,10 @@ impl Arena {
                 continue;
             }
 
-            robot.vm.run_chronon(robot.processor_speed);
+            robot.registers.start_chronon(self.chronon);
+            robot
+                .vm
+                .run_chronon(robot.processor_speed, &mut robot.registers);
             Self::check_bug(robot, idx, self.chronon);
         }
 
@@ -184,7 +208,7 @@ impl Arena {
                 continue;
             }
 
-            robot.vm.step_instruction();
+            robot.vm.step_instruction(&mut robot.registers);
             Self::check_bug(robot, idx, self.chronon);
         }
 
@@ -428,5 +452,43 @@ mod tests {
         // A new battle revives the robot and clears the report.
         arena.start();
         assert!(arena.robots[0].alive && arena.robots[0].bug.is_none());
+    }
+
+    #[test]
+    fn robots_read_their_own_registers() {
+        use crate::arena::vm::Register;
+        let recall = Instruction::Recall.to_magic();
+        // CHRONON' RECALL  ID' RECALL  SYNC  0 JUMP
+        let code = [
+            Register::Chronon.to_magic(),
+            recall,
+            Register::Id.to_magic(),
+            recall,
+            Instruction::Sync.to_magic(),
+            0,
+            JUMP,
+        ];
+        let mut arena = Arena::new();
+        arena.add_robot(&robot(&code, 10), 0);
+        arena.add_robot(&robot(&code, 10), 1);
+        arena.start();
+        arena.step();
+        arena.step();
+        assert_eq!(arena.robots[0].vm.stack, vec![1, 0, 2, 0]);
+        assert_eq!(arena.robots[1].vm.stack, vec![1, 1, 2, 1]);
+    }
+
+    #[test]
+    fn start_resets_registers() {
+        let store = Instruction::Store.to_magic();
+        let aim = crate::arena::vm::Register::Aim.to_magic();
+        let mut arena = Arena::new();
+        arena.add_robot(&robot(&[90, aim, store, 0, JUMP], 10), 0);
+        arena.start();
+        arena.step();
+        assert_eq!(arena.robots[0].registers.aim, 90);
+        arena.start();
+        assert_eq!(arena.robots[0].registers.aim, 0);
+        assert_eq!(arena.robots[0].registers.x, 50);
     }
 }

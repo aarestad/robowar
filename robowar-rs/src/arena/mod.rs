@@ -7,6 +7,8 @@ pub use robot::{
 
 pub mod vm;
 
+pub mod registers;
+
 pub mod engine;
 
 pub mod renderer;
