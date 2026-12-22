@@ -1,8 +1,7 @@
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Error, ErrorKind};
 use std::path::Path;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RobotHardware {
     pub energy: i16,
     pub damage: i16,
@@ -55,12 +54,31 @@ impl Default for RobotHardware {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// Number of icon and sound slots a robot has.
+pub const SLOTS: usize = 10;
+/// Most instructions a robot may have, including the final `END`.
+pub const MAX_INSTRUCTIONS: usize = 5000;
+const END: i16 = 20110;
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Robot {
     pub name: String,
     pub hardware: RobotHardware,
-    pub icon_data: Option<Vec<u8>>,
+    /// Raw `.ico` file contents for icons 0-9.
+    pub icons: [Option<Vec<u8>>; SLOTS],
+    /// Raw `.wav` file contents for sounds 0-9.
+    pub sounds: [Option<Vec<u8>>; SLOTS],
+    /// Compiled machine code, ending with `END`.
     pub code: Vec<i16>,
+    /// RoboTalk source text exactly as stored, including its line endings
+    /// and trailing terminator.
+    pub source: String,
+    /// Drafting Board cursor position saved with the robot.
+    pub cursor_position: i32,
+    /// Whether the source is a "C Robot" rather than RoboTalk.
+    pub c_robot: bool,
+    /// The Drafting Board's "Recompile Lock" setting.
+    pub recompile_lock: bool,
 }
 
 impl Default for Robot {
@@ -68,135 +86,263 @@ impl Default for Robot {
         Self {
             name: "New Robot".to_string(),
             hardware: RobotHardware::default(),
-            icon_data: None,
-            code: vec![20110],
+            icons: Default::default(),
+            sounds: Default::default(),
+            code: vec![END],
+            source: String::new(),
+            cursor_position: 0,
+            c_robot: false,
+            recompile_lock: false,
         }
     }
 }
 
-const MC_REC: u64 = 112;
-const C_REC: u64 = 116;
+// Layout of a RoboWar 5 `.RWR` file. RoboWar 5 addresses the file with
+// 1-based VB `Get`/`Put` positions (`MainWindow.frm`: sndrec = 32,
+// iconrec = 72, MCrec = 112, Crec = 116, soundspresent = 120,
+// zeroexists = 130, recsoundstartzero = 142; `DraftingBoard.frm`:
+// CPosrec = 28, RLock = 140, CRobotRec = 141). The offsets below are 0-based, and the
+// offsets stored *in* the file are 1-based VB positions too.
+const HEADER_LEN: usize = 27;
+const CURSOR_POS: usize = 27;
+const SOUND_STARTS: usize = 31;
+const ICON_STARTS: usize = 71;
+const CODE_START: usize = 111;
+const SOURCE_START: usize = 115;
+const SOUNDS_PRESENT: usize = 119;
+const ICONS_PRESENT: usize = 129;
+const RECOMPILE_LOCK: usize = 139;
+const C_ROBOT: usize = 140;
+/// 0-based offset where sound 0 (the first variable-length data) begins.
+const DATA_START: usize = 141;
 
-pub fn read_robot_file(path: &Path) -> std::io::Result<Robot> {
-    let mut file = File::open(path)?;
+fn invalid(msg: impl Into<String>) -> Error {
+    Error::new(ErrorKind::InvalidData, msg.into())
+}
 
-    let mut buf = [0u8; 22];
-    file.seek(SeekFrom::Start(0))?;
-    file.read_exact(&mut buf)?;
+fn i32_at(bytes: &[u8], offset: usize) -> std::io::Result<i32> {
+    bytes
+        .get(offset..offset + 4)
+        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .ok_or_else(|| invalid(format!("file too short to hold offset {offset}")))
+}
 
-    let hardware = RobotHardware {
-        energy: i16::from_le_bytes([buf[0], buf[1]]),
-        damage: i16::from_le_bytes([buf[2], buf[3]]),
-        shield: i16::from_le_bytes([buf[4], buf[5]]),
-        processor: buf[6],
-        nne: buf[7],
-        turret: buf[8],
-        bullets: buf[9],
-        missiles: buf[10],
-        tac_nukes: buf[11],
-        hellbores: buf[12],
-        mines: buf[13],
-        stunners: buf[14],
-        drones: buf[15],
-        lasers: buf[16],
-        probes: buf[17],
-        reserved: 0,
-        shield_icon: 0,
-        death_icon: 1,
-        hit_icon: 2,
-        block_icon: 3,
-        collision_icon: 4,
-    };
-
-    let mut mc_offset_buf = [0u8; 4];
-    file.seek(SeekFrom::Start(MC_REC))?;
-    file.read_exact(&mut mc_offset_buf)?;
-    let mc_offset = u32::from_le_bytes(mc_offset_buf) as u64;
-
-    let mut code_size_buf = [0u8; 4];
-    file.seek(SeekFrom::Start(C_REC))?;
-    file.read_exact(&mut code_size_buf)?;
-    let code_size = u32::from_le_bytes(code_size_buf) as usize;
-
-    let mut code = Vec::with_capacity(code_size.min(5000));
-    file.seek(SeekFrom::Start(mc_offset))?;
-    for _ in 0..code_size.min(5000) {
-        let mut instr_buf = [0u8; 2];
-        match file.read_exact(&mut instr_buf) {
-            Ok(()) => code.push(i16::from_le_bytes(instr_buf)),
-            Err(_) => break,
-        }
+/// Converts a 1-based VB file position stored in the file to a 0-based
+/// index, checking it lies within the file.
+fn vb_position(value: i32, len: usize, what: &str) -> std::io::Result<usize> {
+    if value < 1 || value as usize > len + 1 {
+        return Err(invalid(format!(
+            "{what} position {value} is outside the file"
+        )));
     }
+    Ok(value as usize - 1)
+}
 
-    let filename = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Unknown")
-        .to_string();
-
-    Ok(Robot {
-        name: filename,
-        hardware,
-        icon_data: None,
-        code,
+fn slice<'a>(bytes: &'a [u8], start: usize, end: usize, what: &str) -> std::io::Result<&'a [u8]> {
+    bytes.get(start..end).ok_or_else(|| {
+        invalid(format!(
+            "{what} spans bytes {start}..{end} outside the file"
+        ))
     })
 }
 
-pub fn save_robot_file(path: &Path, robot: &Robot) -> std::io::Result<()> {
-    use std::fs::OpenOptions;
-    use std::io::Write;
+/// Decodes the source text. RoboWar 5 stored it as Windows ANSI; bytes are
+/// mapped one-to-one to the first 256 code points so saving is lossless.
+fn decode_source(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| b as char).collect()
+}
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
+fn encode_source(text: &str) -> Vec<u8> {
+    text.chars()
+        .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
+        .collect()
+}
 
-    let mut header = [0u8; 22];
-    header[0..2].copy_from_slice(&robot.hardware.energy.to_le_bytes());
-    header[2..4].copy_from_slice(&robot.hardware.damage.to_le_bytes());
-    header[4..6].copy_from_slice(&robot.hardware.shield.to_le_bytes());
-    header[6] = robot.hardware.processor;
-    header[7] = robot.hardware.nne;
-    header[8] = robot.hardware.turret;
-    header[9] = robot.hardware.bullets;
-    header[10] = robot.hardware.missiles;
-    header[11] = robot.hardware.tac_nukes;
-    header[12] = robot.hardware.hellbores;
-    header[13] = robot.hardware.mines;
-    header[14] = robot.hardware.stunners;
-    header[15] = robot.hardware.drones;
-    header[16] = robot.hardware.lasers;
-    header[17] = robot.hardware.probes;
+/// Parses the contents of a RoboWar 5 `.RWR` file.
+pub fn parse_robot(name: &str, bytes: &[u8]) -> std::io::Result<Robot> {
+    let header = slice(bytes, 0, DATA_START, "header")?;
+    let hardware = RobotHardware {
+        energy: i16::from_le_bytes([header[0], header[1]]),
+        damage: i16::from_le_bytes([header[2], header[3]]),
+        shield: i16::from_le_bytes([header[4], header[5]]),
+        processor: header[6],
+        nne: header[7],
+        turret: header[8],
+        bullets: header[9],
+        missiles: header[10],
+        tac_nukes: header[11],
+        hellbores: header[12],
+        mines: header[13],
+        stunners: header[14],
+        drones: header[15],
+        lasers: header[16],
+        probes: header[17],
+        reserved: i32_at(header, 18)?,
+        shield_icon: header[22],
+        death_icon: header[23],
+        hit_icon: header[24],
+        block_icon: header[25],
+        collision_icon: header[26],
+    };
 
-    file.write_all(&header)?;
+    let len = bytes.len();
+    let mut sound_starts = [0usize; SLOTS];
+    let mut icon_starts = [0usize; SLOTS];
+    for c in 0..SLOTS {
+        sound_starts[c] = vb_position(i32_at(bytes, SOUND_STARTS + 4 * c)?, len, "sound")?;
+        icon_starts[c] = vb_position(i32_at(bytes, ICON_STARTS + 4 * c)?, len, "icon")?;
+    }
+    let code_start = vb_position(i32_at(bytes, CODE_START)?, len, "machine code")?;
+    let source_start = vb_position(i32_at(bytes, SOURCE_START)?, len, "source")?;
 
-    let placeholder = [0u8; 100];
-    file.write_all(&placeholder)?;
-
-    let icon_offset: i32 = 142;
-    let icon_offset_bytes = icon_offset.to_le_bytes();
-    file.write_all(&icon_offset_bytes)?;
-    file.write_all(&icon_offset_bytes)?;
-
-    file.seek(SeekFrom::Start(MC_REC))?;
-    let mc_offset: u32 = 142;
-    file.write_all(&mc_offset.to_le_bytes())?;
-
-    let code_size: u32 = robot.code.len() as u32;
-    file.write_all(&code_size.to_le_bytes())?;
-
-    file.write_all(&[0u8; 4])?;
-    file.write_all(&[0u8; 10])?;
-    file.write_all(&[0u8; 2])?;
-    file.write_all(&[0u8; 12])?;
-
-    file.seek(SeekFrom::Start(142))?;
-    for &instr in &robot.code {
-        file.write_all(&instr.to_le_bytes())?;
+    // Each blob runs to the start of the next one: sounds 0-9, icons 0-9,
+    // machine code, then source text (see RoboWar 5's Convert writer).
+    let blob =
+        |present: u8, start: usize, end: usize, what: &str| -> std::io::Result<Option<Vec<u8>>> {
+            if present == 0 {
+                return Ok(None);
+            }
+            Ok(Some(slice(bytes, start, end, what)?.to_vec()))
+        };
+    let mut sounds: [Option<Vec<u8>>; SLOTS] = Default::default();
+    let mut icons: [Option<Vec<u8>>; SLOTS] = Default::default();
+    for c in 0..SLOTS {
+        let sound_end = if c + 1 < SLOTS {
+            sound_starts[c + 1]
+        } else {
+            icon_starts[0]
+        };
+        let icon_end = if c + 1 < SLOTS {
+            icon_starts[c + 1]
+        } else {
+            code_start
+        };
+        sounds[c] = blob(
+            header[SOUNDS_PRESENT + c],
+            sound_starts[c],
+            sound_end,
+            "sound",
+        )?;
+        icons[c] = blob(header[ICONS_PRESENT + c], icon_starts[c], icon_end, "icon")?;
     }
 
-    Ok(())
+    // Read instructions up to and including END, as RoboWar 5 does.
+    let code_bytes = slice(
+        bytes,
+        code_start,
+        source_start.max(code_start),
+        "machine code",
+    )?;
+    let mut code = Vec::new();
+    for pair in code_bytes.chunks_exact(2).take(MAX_INSTRUCTIONS) {
+        let instr = i16::from_le_bytes([pair[0], pair[1]]);
+        code.push(instr);
+        if instr == END {
+            break;
+        }
+    }
+    if code.last() != Some(&END) {
+        return Err(invalid("machine code does not end with END"));
+    }
+
+    let source = decode_source(&bytes[source_start..]);
+
+    Ok(Robot {
+        name: name.to_string(),
+        hardware,
+        icons,
+        sounds,
+        code,
+        source,
+        cursor_position: i32_at(bytes, CURSOR_POS)?,
+        c_robot: header[C_ROBOT] != 0,
+        recompile_lock: header[RECOMPILE_LOCK] != 0,
+    })
+}
+
+/// Serializes a robot in the RoboWar 5 `.RWR` layout.
+pub fn robot_to_bytes(robot: &Robot) -> Vec<u8> {
+    let hw = &robot.hardware;
+    let mut out = vec![0u8; DATA_START];
+    out[0..2].copy_from_slice(&hw.energy.to_le_bytes());
+    out[2..4].copy_from_slice(&hw.damage.to_le_bytes());
+    out[4..6].copy_from_slice(&hw.shield.to_le_bytes());
+    out[6..18].copy_from_slice(&[
+        hw.processor,
+        hw.nne,
+        hw.turret,
+        hw.bullets,
+        hw.missiles,
+        hw.tac_nukes,
+        hw.hellbores,
+        hw.mines,
+        hw.stunners,
+        hw.drones,
+        hw.lasers,
+        hw.probes,
+    ]);
+    out[18..22].copy_from_slice(&hw.reserved.to_le_bytes());
+    out[22..HEADER_LEN].copy_from_slice(&[
+        hw.shield_icon,
+        hw.death_icon,
+        hw.hit_icon,
+        hw.block_icon,
+        hw.collision_icon,
+    ]);
+    out[CURSOR_POS..CURSOR_POS + 4].copy_from_slice(&robot.cursor_position.to_le_bytes());
+    out[C_ROBOT] = robot.c_robot as u8;
+    out[RECOMPILE_LOCK] = robot.recompile_lock as u8;
+
+    // Offsets are stored as 1-based VB positions.
+    let put_position = |out: &mut Vec<u8>, at: usize, index: usize| {
+        out[at..at + 4].copy_from_slice(&((index + 1) as i32).to_le_bytes());
+    };
+    for (c, sound) in robot.sounds.iter().enumerate() {
+        let start = out.len();
+        put_position(&mut out, SOUND_STARTS + 4 * c, start);
+        if let Some(data) = sound {
+            out[SOUNDS_PRESENT + c] = 1;
+            out.extend_from_slice(data);
+        }
+    }
+    for (c, icon) in robot.icons.iter().enumerate() {
+        let start = out.len();
+        put_position(&mut out, ICON_STARTS + 4 * c, start);
+        if let Some(data) = icon {
+            out[ICONS_PRESENT + c] = 1;
+            out.extend_from_slice(data);
+        }
+    }
+
+    let code_start = out.len();
+    put_position(&mut out, CODE_START, code_start);
+    for instr in &robot.code {
+        out.extend_from_slice(&instr.to_le_bytes());
+    }
+
+    let source_start = out.len();
+    put_position(&mut out, SOURCE_START, source_start);
+    out.extend_from_slice(&encode_source(&robot.source));
+    // RoboWar 5 reads one byte less than the rest of the file, so the text
+    // must end with a line terminator (its writers always add one).
+    if !robot.source.ends_with(['\r', '\n']) {
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+/// Reads a RoboWar 5 `.RWR` file. The robot is named after the file.
+pub fn read_robot_file(path: &Path) -> std::io::Result<Robot> {
+    let bytes = std::fs::read(path)?;
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Unknown");
+    parse_robot(name, &bytes)
+}
+
+pub fn save_robot_file(path: &Path, robot: &Robot) -> std::io::Result<()> {
+    std::fs::write(path, robot_to_bytes(robot))
 }
 
 pub fn load_sample_robots(robots_dir: &Path) -> Vec<Robot> {
@@ -219,11 +365,157 @@ pub fn load_sample_robots(robots_dir: &Path) -> Vec<Robot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn sample(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/robots")
+            .join(name)
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("robowar-robot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    fn sample_robot() -> Robot {
+        let mut robot = Robot {
+            name: "Tester".to_string(),
+            code: vec![20142, 4982, -5, END],
+            source: "# test\r\nmain:\r\n  main jump\r\n caf\u{e9}\r\n".to_string(),
+            cursor_position: 17,
+            c_robot: false,
+            recompile_lock: true,
+            ..Robot::default()
+        };
+        robot.hardware.energy = 150;
+        robot.hardware.damage = 60;
+        robot.hardware.processor = 50;
+        robot.hardware.reserved = -7;
+        robot.hardware.collision_icon = 1;
+        robot.icons[0] = Some(vec![0, 0, 1, 0, 9, 9]);
+        robot.icons[9] = Some(vec![0, 0, 1, 0]);
+        robot.sounds[3] = Some(b"RIFF1234".to_vec());
+        robot
+    }
 
     #[test]
     fn test_default_robot() {
         let robot = Robot::default();
         assert_eq!(robot.name, "New Robot");
         assert_eq!(robot.hardware.energy, 100);
+        assert_eq!(robot.code, vec![END]);
+    }
+
+    #[test]
+    fn save_then_read_round_trips() {
+        let robot = sample_robot();
+        let path = temp_path("Tester.RWR");
+        save_robot_file(&path, &robot).unwrap();
+        let loaded = read_robot_file(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(loaded, robot);
+    }
+
+    #[test]
+    fn writer_uses_vb_one_based_positions() {
+        let bytes = robot_to_bytes(&sample_robot());
+        // Sound 0 starts at VB position 142 (byte 141).
+        assert_eq!(i32_at(&bytes, SOUND_STARTS).unwrap(), 142);
+        assert_eq!(bytes[SOUNDS_PRESENT + 3], 1);
+        assert_eq!(bytes[ICONS_PRESENT], 1);
+        assert_eq!(bytes[ICONS_PRESENT + 1], 0);
+        assert_eq!(bytes[RECOMPILE_LOCK], 1);
+        let code_pos = i32_at(&bytes, CODE_START).unwrap() as usize;
+        assert_eq!(&bytes[code_pos - 1..code_pos + 1], &20142i16.to_le_bytes());
+        let source_pos = i32_at(&bytes, SOURCE_START).unwrap() as usize;
+        assert_eq!(source_pos - code_pos, 4 * 2);
+        assert!(bytes.ends_with(b"caf\xe9\r\n"));
+    }
+
+    #[test]
+    fn reads_dialectix_sample() {
+        let robot = read_robot_file(&sample("Dialectix.RWR")).unwrap();
+        assert_eq!(robot.name, "Dialectix");
+        let hw = &robot.hardware;
+        assert_eq!(
+            (hw.energy, hw.damage, hw.shield, hw.processor),
+            (150, 60, 0, 50)
+        );
+        // DEBUG CHRONON' RECALL 4982 40 RADAR' SETPARAM IFG
+        assert_eq!(
+            &robot.code[..8],
+            &[20142, 20346, 20109, 4982, 40, 20343, 20157, 20140]
+        );
+        assert_eq!(robot.code.len(), 4985);
+        assert!(robot.source.starts_with("+-----"));
+        assert_eq!(robot.icons.iter().flatten().count(), 10);
+        assert_eq!(robot.sounds.iter().flatten().count(), 6);
+        for sound in robot.sounds.iter().flatten() {
+            assert!(sound.starts_with(b"RIFF"));
+        }
+        for icon in robot.icons.iter().flatten() {
+            assert!(icon.starts_with(&[0, 0, 1, 0]));
+        }
+    }
+
+    #[test]
+    fn reads_empty_standard_robot() {
+        let robot = read_robot_file(&sample("Standard.RWR")).unwrap();
+        assert_eq!(robot.code, vec![END]);
+        assert_eq!(robot.source, "\r\n");
+        assert!(robot.icons.iter().all(Option::is_none));
+        assert_eq!(robot.hardware.shield, 50);
+    }
+
+    #[test]
+    fn every_sample_robot_loads_and_round_trips() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/robots");
+        let mut count = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let robot =
+                read_robot_file(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert_eq!(robot.code.last(), Some(&END), "{}", path.display());
+            assert!(robot.code.len() <= MAX_INSTRUCTIONS);
+            let original = std::fs::read(&path).unwrap();
+            assert!(
+                robot_to_bytes(&robot) == original,
+                "{} does not round-trip",
+                path.display()
+            );
+            count += 1;
+        }
+        assert_eq!(count, 13);
+    }
+
+    #[test]
+    fn writer_terminates_unterminated_source() {
+        let mut robot = sample_robot();
+        robot.source = "main jump".to_string();
+        assert!(robot_to_bytes(&robot).ends_with(b"main jump\r\n"));
+        robot.source = "main jump\r".to_string();
+        assert!(robot_to_bytes(&robot).ends_with(b"main jump\r"));
+    }
+
+    #[test]
+    fn truncated_file_is_an_error() {
+        let bytes = robot_to_bytes(&sample_robot());
+        assert!(parse_robot("x", &bytes[..100]).is_err());
+    }
+
+    #[test]
+    fn out_of_range_offset_is_an_error() {
+        let mut bytes = robot_to_bytes(&sample_robot());
+        bytes[CODE_START..CODE_START + 4].copy_from_slice(&999_999i32.to_le_bytes());
+        assert!(parse_robot("x", &bytes).is_err());
+    }
+
+    #[test]
+    fn code_without_end_is_an_error() {
+        let mut robot = sample_robot();
+        robot.code = vec![1, 2, 3];
+        assert!(parse_robot("x", &robot_to_bytes(&robot)).is_err());
     }
 }
