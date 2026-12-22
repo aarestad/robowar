@@ -729,11 +729,109 @@ impl Vm {
 mod tests {
     use super::*;
 
+    const END: i16 = 20110;
+
+    /// Runs `code` (an `END` is appended) and returns the finished VM.
+    fn run(code: &[i16]) -> Vm {
+        let mut vm = Vm::new();
+        vm.code = code.to_vec();
+        vm.code.push(END);
+        vm.execute();
+        vm
+    }
+
+    fn op(i: Instruction) -> i16 {
+        i.to_magic()
+    }
+
     #[test]
     fn test_vm_basic_math() {
         let mut vm = Vm::new();
         vm.stack = vec![3, 5];
         vm.execute_instruction(Instruction::Plus.to_magic());
         assert_eq!(vm.stack.last(), Some(&8));
+    }
+
+    #[test]
+    fn arithmetic_operators() {
+        assert_eq!(run(&[4, 5, op(Instruction::Plus)]).stack, vec![9]);
+        assert_eq!(run(&[9, 3, op(Instruction::Minus)]).stack, vec![6]);
+        assert_eq!(run(&[2, 4, op(Instruction::Times)]).stack, vec![8]);
+    }
+
+    #[test]
+    fn division_truncates() {
+        assert_eq!(run(&[22, 3, op(Instruction::Division)]).stack, vec![7]);
+    }
+
+    #[test]
+    fn division_by_zero_is_an_error() {
+        assert!(run(&[1, 0, op(Instruction::Division)]).error.is_some());
+    }
+
+    #[test]
+    fn comparison_operators() {
+        assert_eq!(run(&[2, 2, op(Instruction::Same)]).stack, vec![1]);
+        assert_eq!(run(&[2, 1, op(Instruction::Same)]).stack, vec![0]);
+        assert_eq!(run(&[5, 5, op(Instruction::NotSame)]).stack, vec![0]);
+        assert_eq!(run(&[5, 4, op(Instruction::NotSame)]).stack, vec![1]);
+        assert_eq!(run(&[5, 4, op(Instruction::More)]).stack, vec![1]);
+        assert_eq!(run(&[4, 5, op(Instruction::More)]).stack, vec![0]);
+        assert_eq!(run(&[7, 3, op(Instruction::Less)]).stack, vec![0]);
+        assert_eq!(run(&[3, 7, op(Instruction::Less)]).stack, vec![1]);
+    }
+
+    #[test]
+    fn swap_and_dup() {
+        assert_eq!(run(&[1, 2, op(Instruction::Swap)]).stack, vec![2, 1]);
+        assert_eq!(run(&[5, op(Instruction::Dup)]).stack, vec![5, 5]);
+    }
+
+    #[test]
+    fn abs_and_chs() {
+        let mut vm = Vm::new();
+        vm.stack = vec![-8];
+        vm.execute_instruction(op(Instruction::Abs));
+        assert_eq!(vm.stack, vec![8]);
+        assert_eq!(run(&[3, op(Instruction::Chs)]).stack, vec![-3]);
+    }
+
+    #[test]
+    fn nop_does_nothing() {
+        assert_eq!(run(&[7, op(Instruction::Nop)]).stack, vec![7]);
+    }
+
+    #[test]
+    fn end_stops_execution() {
+        let vm = run(&[1, END, 2]);
+        assert_eq!(vm.stack, vec![1]);
+        assert!(!vm.running);
+    }
+
+    #[test]
+    fn binary_operator_on_short_stack_underflows() {
+        assert!(run(&[1, op(Instruction::Plus)]).error.is_some());
+        assert!(run(&[op(Instruction::Dup)]).error.is_some());
+    }
+
+    #[test]
+    fn stack_is_capped_at_100_entries() {
+        let mut vm = Vm::new();
+        for i in 0..100 {
+            vm.push(i);
+        }
+        assert!(vm.error.is_none());
+        vm.push(100);
+        assert!(vm.error.is_some());
+        assert_eq!(vm.stack.len(), 100);
+    }
+
+    #[test]
+    fn instruction_magic_numbers_round_trip() {
+        for magic in 20000..20400 {
+            if let Some(instr) = Instruction::from_magic(magic) {
+                assert_eq!(instr.to_magic(), magic, "{instr:?}");
+            }
+        }
     }
 }

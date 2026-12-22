@@ -172,7 +172,16 @@ pub fn save_preferences(config_dir: &Path, prefs: &Preferences) -> Result<(), Co
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Seek;
+    use std::path::PathBuf;
+
+    /// A fresh, empty directory under the system temp dir for one test.
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("robowar-config-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn test_preferences_default() {
@@ -180,5 +189,80 @@ mod tests {
         assert!(prefs.sounds);
         assert!(prefs.scoring_system);
         assert_eq!(prefs.battle_speed, 50);
+    }
+
+    #[test]
+    fn read_helpers_decode_little_endian_values() {
+        let dir = temp_dir("read-helpers");
+        let path = dir.join("values.bin");
+        let mut bytes = vec![0u8; 16];
+        bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
+        bytes[2..6].copy_from_slice(&(-1234i32).to_le_bytes());
+        bytes[6] = 7;
+        bytes[8..12].copy_from_slice(&2.5f32.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+
+        let mut file = File::open(&path).unwrap();
+        assert!(read_bool(&mut file, 0).unwrap());
+        assert!(!read_bool(&mut file, 12).unwrap());
+        assert_eq!(read_i32(&mut file, 2).unwrap(), -1234);
+        assert_eq!(read_u8(&mut file, 6).unwrap(), 7);
+        assert_eq!(read_f32(&mut file, 8).unwrap(), 2.5);
+    }
+
+    #[test]
+    fn read_helpers_past_end_of_file_return_defaults() {
+        let dir = temp_dir("read-past-end");
+        let path = dir.join("short.bin");
+        fs::write(&path, [1u8]).unwrap();
+
+        let mut file = File::open(&path).unwrap();
+        assert!(!read_bool(&mut file, 100).unwrap());
+        assert_eq!(read_i32(&mut file, 100).unwrap(), 0);
+        assert_eq!(read_u8(&mut file, 100).unwrap(), 0);
+        assert_eq!(read_f32(&mut file, 100).unwrap(), 1.0);
+    }
+
+    #[test]
+    fn preferences_save_and_load_round_trip() {
+        let dir = temp_dir("round-trip");
+        let prefs = Preferences {
+            sounds: false,
+            battle_speed: 77,
+            debugger_window_x: -5,
+            ..Preferences::default()
+        };
+        save_preferences(&dir, &prefs).unwrap();
+
+        let loaded = load_preferences(&dir);
+        assert!(!loaded.sounds);
+        assert_eq!(loaded.battle_speed, 77);
+        assert_eq!(loaded.debugger_window_x, -5);
+    }
+
+    #[test]
+    fn load_preferences_falls_back_to_defaults() {
+        let dir = temp_dir("fallback");
+        assert_eq!(load_preferences(&dir).battle_speed, 50);
+
+        fs::write(dir.join("preferences.json"), "not json").unwrap();
+        assert_eq!(load_preferences(&dir).battle_speed, 50);
+    }
+
+    #[test]
+    fn convert_cfg_to_json_writes_json_file() {
+        let dir = temp_dir("convert");
+        let cfg = dir.join("MainPrefs.cfg");
+        let mut bytes = vec![0u8; 13002];
+        bytes[11000..11004].copy_from_slice(&42i32.to_le_bytes());
+        fs::write(&cfg, &bytes).unwrap();
+
+        let json_path = dir.join("out").join("prefs.json");
+        let prefs = convert_cfg_to_json(&cfg, &json_path).unwrap();
+        assert_eq!(prefs.battle_speed, 42);
+
+        let written: Preferences =
+            serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(written.battle_speed, 42);
     }
 }
