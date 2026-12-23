@@ -15,6 +15,8 @@ pub mod rng;
 
 pub mod sensors;
 
+pub mod shots;
+
 pub mod engine;
 
 pub mod renderer;

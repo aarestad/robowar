@@ -15,7 +15,7 @@ The crate is mostly a **GTK4 UI shell**. It doesn't yet have a working game engi
 | `.cfg` → JSON preference converter (`config/mod.rs`, `convert-cfg` CLI) | Exists; byte offsets not verified against `MainWindow.frm` |
 | `.rwr` robot loading (`arena/robot.rs`) | Hardware bytes 0–17 are read correctly; the rest is **broken** (see P0) |
 | RoboTalk VM (`arena/vm.rs`) | Has about a dozen correct primitives; **most opcodes map to the wrong instructions** (see P0) |
-| Battle engine (`arena/engine.rs`) | Skeleton only: VM actions are never applied, robots never move, and `fire_weapon` is never called |
+| Battle engine (`arena/engine.rs`) | RoboWar 5's chronon loop, sensors and weapons; SIGNAL and scoring still to do |
 | Arena rendering | `renderer.rs` holds only constants; the main window shows a "Render support coming soon" label |
 | Drafting Board | Text box only; there is no compiler (numeric tokens are kept and everything else is dropped) |
 | Hardware Store | Spin buttons with an invented point formula; results are thrown away |
@@ -78,7 +78,7 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [x] Sensors (`arena/sensors.rs`, VB's arithmetic): `RANGE` (within √91 px of AIM+LOOK; dead robots and teammates read 0), `RADAR` (shots within 20° of AIM+SCAN, lasers excluded), `DOPPLER` (0 for stunned, colliding or drained targets), `NEAREST` (bearing minus AIM; processor above 10 is `BuggyNearest`)
 - [x] Status kept by the robot: `ENERGY`, `DAMAGE`, `SHIELD` (1 energy per point, refunded when lowered up to max energy, cap 150, negative ignored), `CHRONON`, `ID`, `KILLS`
 - [x] Status that needs the arena: `RANDOM` (`Round(360 * Rnd)`, so 0–360), `ROBOTS`, `TEAMMATES`
-- [ ] Weapons written through registers: `FIRE`, `BULLET`, `MISSILE`, `NUKE`, `HELLBORE`, `STUNNER`, `MINE`, `LASER`, `DRONE`, `MEGANUKE` (see P2). Firing must set `Registers::fired`
+- [x] Weapons written through registers: `FIRE`, `BULLET`, `MISSILE`, `NUKE`, `HELLBORE`, `STUNNER`, `MINE`, `LASER`, `DRONE`, `MEGANUKE`. Firing sets `Registers::fired`; after MOVEX/MOVEY (without Move and Shoot) the energy is still paid but nothing is fired
 - [x] Team: `CHANNEL` (1–10, otherwise `BuggyChannel`)
 - [ ] Team: `SIGNAL` (per team, per channel; storing queues teammates' SIGNAL interrupts)
 - [x] `PROBE` plus its probe selector (DAMAGE, ENERGY, SHIELD, ID, TEAMMATES, AIM, LOOK, SCAN); no probe hardware is `BuggyProbes`
@@ -103,15 +103,15 @@ What already matches the VB reference (only worth keeping as building blocks):
 
 - [x] Robot state: position, speed, aim (starts at 90), look, scan, energy, damage, shield, stasis, team, kills, alive/death cause, all in `Registers` plus `RobotState` (the `Direction` enum and placeholder shot code are gone)
 - [x] Random start placement (`PlaceRobot`/`MasterPlace2..6`: 15–285 per axis, more than 40 apart), any number of robots in the engine (the main window still caps at 4; see P4)
-- [x] Each chronon, in VB's order: upkeep per robot (shield decay, regeneration, movement, collisions, walls), interrupts and VM budgets (alternating 1..N / N..1 between battles), stun countdown, deaths, end of battle. Projectiles slot in after the stun countdown (see Weapons)
+- [x] Each chronon, in VB's order: upkeep per robot (shield decay, regeneration, movement, collisions, walls), interrupts and VM budgets (alternating 1..N / N..1 between battles), stun countdown, shot pass, deaths, end of battle
 - [x] Energy regenerates +2 per chronon up to max; negative energy freezes the robot; optional death below −200 (overloading)
 - [x] Shield decay: ½ per chronon at or below max shield, 2 per chronon above it; cap 150
 - [x] Wall contact damage (x or y outside 10–290: 5 points, shield first, pushed back inside); robot-to-robot collisions (distance² ≤ 400) do 1 point to both once per chronon and undo the move (no kill credit)
 - [ ] No firing in a chronon that used MOVEX/MOVEY (toggleable)
-- [ ] Weapon energy is capped at max energy
-- [ ] Weapons: bullets (speed 12; rubber ½×, normal 1×, explosive with a 36 px blast), missiles (speed 5, 2×), TacNukes (radius 50 over 10 chronons, 2×), hellbores (speed = energy, 4–20, zero the target's shields), stunners (speed 14, 1 chronon of stasis per 4 energy), mines (arm after a delay, 2×(energy−5)). Check the exact constants against `Combat()`
-- [ ] VB-only weapons: lasers (`ShotPower = energy \ 5`, hits the ranged robot instantly), drones (track a target, live 100 chronons), MegaNuke
-- [ ] Using a weapon without the matching hardware is an error (`BuggyMissiles` etc.)
+- [x] Weapon energy is capped at max energy (bullets, missiles, stunners, drones); lasers cap at current energy; hellbores, nukes and mines are not capped
+- [x] Weapons (`arena/shots.rs`, constants from `Combat()`): bullets (speed 12; rubber ½×, normal 1×, explosive: goes off 4 chronons after hitting, 2× within 45 px), missiles (speed 5, 2×), TacNukes (2× within 60 px after 10 chronons), hellbores (speed = energy, 4–20, zero the target's shield), stunners (speed 14, 1 chronon of stun per 4 energy), mines (arm after 10 chronons, 2×(energy−5)). As in VB, a hit lands a chronon later and shows on RADAR meanwhile; bullets and stunners also hit robots they jump over
+- [x] VB-only weapons: lasers (`energy \ 5` to the ranged robot, landing next chronon), drones (chase the ranged robot for 100 chronons; shot down by bullets, missiles and hellbores within ~7 px, and by blasts), MegaNuke (1.5× within 60 px after 20 chronons). The turret tip (`TurretX2`) is tracked for where a laser hit shows on RADAR
+- [x] Using a weapon without the matching hardware is an error ("Missiles not enabled.", ...; NUKE and MEGANUKE both need TacNukes)
 - [ ] Shields absorb damage before it reaches the damage rating
 - [x] Kill credit at death (`last_hitter`, not for wall/collision deaths, suicides or teammates); shots must set `last_hitter`
 - [ ] Scoring at the end of the battle (`KillPoints`, `RewardPoints`; Standard and Mac 4.5.2 scoring)

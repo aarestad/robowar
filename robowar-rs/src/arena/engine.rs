@@ -9,7 +9,8 @@
 //! 2. Each live robot that is not stunned and has at least 1 energy runs its
 //!    interrupts and up to its processor speed in instructions. The order
 //!    alternates between 1..N and N..1 from one battle to the next.
-//! 3. Stun counters tick down. (Shots will move and hit here.)
+//! 3. Stun counters tick down, then the shot pass moves every shot. Hits
+//!    marked in one pass do their damage in the next.
 //! 4. Robots with no damage left die; deaths queue ROBOTS and TEAMMATES
 //!    interrupts, and once one robot or team is left the battle runs for 20
 //!    more chronons.
@@ -19,7 +20,8 @@ use super::interrupts::Interrupts;
 use super::registers::{ARENA_MAX, Registers, RobotIo};
 use super::rng::Rng;
 use super::robot::{Robot, RobotHardware};
-use super::sensors::{self, Body};
+use super::sensors::{self, Body, cosine, sine};
+use super::shots::{Shot, ShotKind, Shots, Victim};
 use super::vm::{Register, Vm, VmError, VmErrorKind};
 
 /// Robots within this squared distance of each other are colliding.
@@ -159,6 +161,9 @@ impl RobotState {
         self.registers = Registers {
             x: start.0,
             y: start.1,
+            // AIM starts at 90, so the turret points right (`PlaceRobotTurret`).
+            turret_x: start.0 + 10,
+            turret_y: start.1,
             ..Registers::for_robot(&self.hardware, id as i32)
         };
         self.vm.interrupts = Interrupts::new(self.registers.damage);
@@ -185,24 +190,17 @@ impl RobotState {
     }
 
     fn undo_move(&mut self) {
-        self.registers.x -= self.registers.speed_x;
-        self.registers.y -= self.registers.speed_y;
+        let r = &mut self.registers;
+        r.x -= r.speed_x;
+        r.y -= r.speed_y;
+        r.turret_x -= r.speed_x;
+        r.turret_y -= r.speed_y;
     }
 
     fn die(&mut self, chronon: i32, cause: DeathCause) {
         self.alive = false;
         self.death = Some(Death { chronon, cause });
     }
-}
-
-/// A shot in flight, as the sensors see it. (The weapons work fills in the
-/// rest.)
-#[derive(Debug, Clone, PartialEq)]
-pub struct Shot {
-    pub x: f64,
-    pub y: f64,
-    /// Whether RADAR sees it (VB's radar skips lasers).
-    pub on_radar: bool,
 }
 
 /// The `RobotIo` a robot runs against: its own registers, plus the rest of
@@ -212,7 +210,7 @@ struct ArenaIo<'a> {
     me: usize,
     regs: &'a mut Registers,
     robots: &'a [RobotState],
-    shots: &'a [Shot],
+    shots: &'a mut Shots,
     rng: &'a mut Rng,
     /// What ROBOTS' reads.
     robots_left: i32,
@@ -268,7 +266,7 @@ impl ArenaIo<'_> {
     }
 
     fn radar(&self) -> i32 {
-        let shots = self.shots.iter().filter(|s| s.on_radar).map(|s| (s.x, s.y));
+        let shots = self.shots.on_radar();
         sensors::radar(
             self.regs.x,
             self.regs.y,
@@ -330,6 +328,136 @@ impl ArenaIo<'_> {
     }
 }
 
+/// Which hardware each weapon needs, and its name in the error message.
+fn weapon_hardware(reg: Register, hw: &RobotHardware) -> Option<(u8, &'static str)> {
+    Some(match reg {
+        Register::Missile => (hw.missiles, "Missiles"),
+        Register::Stunner => (hw.stunners, "Stunners"),
+        Register::Hellbore => (hw.hellbores, "Hellbores"),
+        Register::Nuke | Register::MegaNuke => (hw.tac_nukes, "TacNukes"),
+        Register::Mine => (hw.mines, "Mines"),
+        Register::Laser => (hw.lasers, "Lasers"),
+        Register::Drone => (hw.drones, "Drones"),
+        _ => return None,
+    })
+}
+
+impl ArenaIo<'_> {
+    /// Storing to a weapon register (VB's `insFIRE`, `insMISSILE`, ...).
+    /// Energy is paid even when Disallow Move and Shoot stops the shot.
+    fn fire(&mut self, reg: Register, value: i32) -> Result<(), VmErrorKind> {
+        if let Some((0, name)) = weapon_hardware(reg, &self.me().hardware) {
+            return Err(VmErrorKind::NotEnabled(name));
+        }
+        if reg == Register::Bullet && self.regs.bullet_mode == 2 {
+            self.regs.bullet_mode = 20;
+        }
+        let chronon = self.regs.chronon;
+        let r = &*self.regs;
+        let muzzle = (
+            (f64::from(r.x) + 11.0 * sine(r.aim)) as f32,
+            (f64::from(r.y) - 11.0 * cosine(r.aim)) as f32,
+        );
+        let here = (r.x as f32, r.y as f32);
+        let capped = value.min(r.max_energy);
+        let shot = |kind, (x, y): (f32, f32), power| Shot {
+            angle: r.aim,
+            power,
+            shooter: Some(self.me),
+            ..Shot::new(kind, x, y)
+        };
+        let (cost, shot) = match reg {
+            Register::Fire | Register::Bullet if value > 0 => {
+                let (kind, power) = match r.bullet_mode {
+                    0 => (ShotKind::Bullet, capped / 2),
+                    2 => (ShotKind::ExplosiveBullet, capped),
+                    _ => (ShotKind::Bullet, capped),
+                };
+                (capped, shot(kind, muzzle, power))
+            }
+            Register::Missile if value > 0 => (capped, shot(ShotKind::Missile, muzzle, 2 * capped)),
+            // Stunners and hellbores credit nobody.
+            Register::Stunner if value > 0 => (
+                capped,
+                Shot {
+                    shooter: None,
+                    ..shot(ShotKind::Stunner, muzzle, capped / 4)
+                },
+            ),
+            Register::Hellbore if (4..=20).contains(&value) => (
+                value,
+                Shot {
+                    shooter: None,
+                    ..shot(ShotKind::Hellbore, muzzle, value)
+                },
+            ),
+            Register::Nuke | Register::MegaNuke if value > 0 => {
+                let kind = if reg == Register::Nuke {
+                    ShotKind::TacNuke
+                } else {
+                    ShotKind::MegaNuke
+                };
+                (
+                    value,
+                    Shot {
+                        fire_time: chronon,
+                        ..shot(kind, here, value)
+                    },
+                )
+            }
+            Register::Mine if value > 5 => (
+                value,
+                Shot {
+                    fire_time: chronon,
+                    ..shot(ShotKind::Mine, here, 2 * (value - 5))
+                },
+            ),
+            Register::Laser | Register::Drone if value > 0 => {
+                let Some((t, _)) = self.ranged(false).filter(|&(t, _)| self.robots[t].alive) else {
+                    return Ok(());
+                };
+                let target = self.registers_of(t);
+                if reg == Register::Laser {
+                    // Capped by current energy, not max. The hit shows on
+                    // RADAR at the target, less the shooter's turret offset.
+                    let value = value.min(r.energy);
+                    let at = (
+                        (target.x - r.turret_x + r.x) as f32,
+                        (target.y - r.turret_y + r.y) as f32,
+                    );
+                    (
+                        value,
+                        Shot {
+                            target: t,
+                            ..shot(ShotKind::Laser, at, value / 5)
+                        },
+                    )
+                } else {
+                    (
+                        capped,
+                        Shot {
+                            target: t,
+                            fire_time: chronon + 100,
+                            ..shot(ShotKind::Drone, muzzle, capped / 2)
+                        },
+                    )
+                }
+            }
+            _ => return Ok(()),
+        };
+        self.regs.energy -= cost;
+        if self.regs.moved && !self.regs.move_and_shoot_allowed {
+            return Ok(());
+        }
+        if self.regs.bullet_mode == 20 && matches!(reg, Register::Fire | Register::Bullet) {
+            self.regs.bullet_mode = 2;
+        }
+        self.shots.add(shot);
+        self.regs.fired = true;
+        Ok(())
+    }
+}
+
 impl RobotIo for ArenaIo<'_> {
     fn recall(&mut self, reg: Register) -> Result<i32, VmErrorKind> {
         let me = self.me();
@@ -353,7 +481,19 @@ impl RobotIo for ArenaIo<'_> {
     }
 
     fn store(&mut self, reg: Register, value: i32) -> Result<(), VmErrorKind> {
-        self.regs.store(reg, value)
+        match reg {
+            Register::Fire
+            | Register::Bullet
+            | Register::Missile
+            | Register::Stunner
+            | Register::Hellbore
+            | Register::Nuke
+            | Register::MegaNuke
+            | Register::Mine
+            | Register::Laser
+            | Register::Drone => self.fire(reg, value),
+            _ => self.regs.store(reg, value),
+        }
     }
 
     fn set_selector(&mut self, reg: Register, value: i32) {
@@ -381,7 +521,7 @@ impl RobotIo for ArenaIo<'_> {
 pub struct Arena {
     pub robots: Vec<RobotState>,
     /// Shots in flight.
-    pub shots: Vec<Shot>,
+    pub shots: Shots,
     /// The current chronon, counting from 0.
     pub chronon: i32,
     pub running: bool,
@@ -415,7 +555,7 @@ impl Arena {
     pub fn new() -> Self {
         Self {
             robots: Vec::new(),
-            shots: Vec::new(),
+            shots: Shots::default(),
             chronon: 0,
             running: false,
             winner: None,
@@ -517,6 +657,7 @@ impl Arena {
                 robot.stunned -= 1;
             }
         }
+        self.advance_shots();
         for robot in &mut self.robots {
             if robot.alive && robot.registers.damage < 1 {
                 robot.die(self.chronon, DeathCause::Dead);
@@ -528,6 +669,24 @@ impl Arena {
         if Some(self.chronon) == self.end_at.or(limit) {
             self.finish();
         }
+    }
+
+    /// Step 3: the shot pass.
+    fn advance_shots(&mut self) {
+        let mut victims: Vec<Victim> = self
+            .robots
+            .iter_mut()
+            .map(|r| Victim {
+                x: r.registers.x,
+                y: r.registers.y,
+                alive: r.alive,
+                shield: &mut r.registers.shield,
+                damage: &mut r.registers.damage,
+                stunned: &mut r.stunned,
+                last_hitter: &mut r.last_hitter,
+            })
+            .collect();
+        self.shots.advance(self.chronon, &mut victims);
     }
 
     /// Advances the battle by one chronon (used by the debugger).
@@ -578,6 +737,8 @@ impl Arena {
                 if r.energy >= 1 {
                     r.x += r.speed_x;
                     r.y += r.speed_y;
+                    r.turret_x += r.speed_x;
+                    r.turret_y += r.speed_y;
                 }
             }
             self.collide(i);
@@ -630,8 +791,10 @@ impl Arena {
         if robot.wall {
             r.damage = r.damage.min(r.damage - WALL_DAMAGE + r.shield);
             r.shield = (r.shield - WALL_DAMAGE).max(0);
-            r.x = r.x.clamp(0, ARENA_MAX);
-            r.y = r.y.clamp(0, ARENA_MAX);
+            let (x, y) = (r.x.clamp(0, ARENA_MAX), r.y.clamp(0, ARENA_MAX));
+            r.turret_x += x - r.x;
+            r.turret_y += y - r.y;
+            (r.x, r.y) = (x, y);
         }
     }
 
@@ -659,7 +822,7 @@ impl Arena {
                 me: i,
                 regs: &mut regs,
                 robots: &self.robots,
-                shots: &self.shots,
+                shots: &mut self.shots,
                 rng: &mut self.rng,
                 robots_left,
             };
@@ -792,9 +955,12 @@ mod tests {
     }
 
     /// Moves robot `i` to (x, y), away from walls and others by default.
+    /// Moves robot `i` to (x, y), turret tip and all.
     fn put(arena: &mut Arena, i: usize, x: i32, y: i32) {
-        arena.robots[i].registers.x = x;
-        arena.robots[i].registers.y = y;
+        let r = &mut arena.robots[i].registers;
+        r.turret_x += x - r.x;
+        r.turret_y += y - r.y;
+        (r.x, r.y) = (x, y);
     }
 
     fn regs(arena: &Arena, i: usize) -> &Registers {
@@ -1349,16 +1515,9 @@ mod tests {
     fn radar_sees_shots_in_the_scan_cone() {
         let code = read(Register::Radar);
         let mut arena = sensing(&code, &[(50, 50)], (150, 150));
-        arena.shots.push(Shot {
-            x: 230.0,
-            y: 150.0,
-            on_radar: true,
-        });
-        arena.shots.push(Shot {
-            x: 200.0,
-            y: 150.0,
-            on_radar: false,
-        });
+        // A mine is on RADAR; a laser in flight is not.
+        arena.shots.add(Shot::new(ShotKind::Mine, 230.0, 150.0));
+        arena.shots.add(Shot::new(ShotKind::Laser, 200.0, 150.0));
         arena.step();
         assert_eq!(arena.robots[0].vm.stack, vec![80]);
     }
@@ -1433,5 +1592,141 @@ mod tests {
         put(&mut arena, 1, 250, 150);
         arena.step();
         assert_eq!(arena.robots[0].vm.stack.last(), Some(&99));
+    }
+
+    // ---- Weapons ----
+
+    fn store_op(r: Register, value: i16) -> [i16; 3] {
+        [value, reg(r), STORE]
+    }
+
+    fn shots(arena: &Arena) -> Vec<Shot> {
+        arena.shots.iter().copied().collect()
+    }
+
+    #[test]
+    fn firing_spends_energy_and_launches_a_bullet() {
+        let mut arena = sensing(&store_op(Register::Fire, 20), &[(50, 50)], (150, 150));
+        arena.robots[0].registers.bullet_mode = 0;
+        arena.step();
+        assert_eq!(regs(&arena, 0).energy, 80);
+        let s = shots(&arena);
+        assert_eq!(s.len(), 1);
+        // Out of the muzzle 11 pixels right (AIM 90), then 12 more in the
+        // shot pass. Rubber bullets do half power.
+        assert_eq!(
+            (s[0].kind, s[0].x.round(), s[0].y.round()),
+            (ShotKind::Bullet, 173.0, 150.0)
+        );
+        assert_eq!((s[0].power, s[0].shooter), (10, Some(0)));
+    }
+
+    #[test]
+    fn shots_are_capped_at_max_energy() {
+        let mut arena = sensing(&store_op(Register::Fire, 500), &[(50, 50)], (150, 150));
+        arena.robots[0].hardware.bullets = 1;
+        arena.robots[0].registers.bullet_mode = 1;
+        arena.step();
+        assert_eq!(regs(&arena, 0).energy, 0);
+        assert_eq!(shots(&arena)[0].power, 100);
+    }
+
+    #[test]
+    fn weapons_need_their_hardware() {
+        for (r, msg) in [
+            (Register::Missile, "Missiles not enabled."),
+            (Register::MegaNuke, "TacNukes not enabled."),
+            (Register::Laser, "Lasers not enabled."),
+        ] {
+            let mut arena = sensing(&store_op(r, 10), &[(50, 50)], (150, 150));
+            arena.step();
+            assert_eq!(arena.robots[0].bug().unwrap().error.to_string(), msg);
+        }
+    }
+
+    #[test]
+    fn moving_first_stops_the_shot_but_not_the_cost() {
+        let mut code = store_op(Register::MoveX, 5).to_vec();
+        code.extend(store_op(Register::Fire, 20));
+        let mut arena = sensing(&code, &[(50, 50)], (150, 150));
+        arena.step();
+        assert_eq!(regs(&arena, 0).energy, 70);
+        assert!(shots(&arena).is_empty());
+    }
+
+    #[test]
+    fn a_bullet_kill_credits_the_shooter() {
+        let mut arena = sensing(&store_op(Register::Fire, 50), &[(150, 150)], (100, 150));
+        arena.robots[0].registers.bullet_mode = 1;
+        arena.robots[1].registers.damage = 10;
+        // Muzzle at 111, then 123, 135, 147: a hit in chronon 2, damage in 3.
+        for _ in 0..3 {
+            arena.step();
+        }
+        assert!(arena.robots[1].alive);
+        arena.step();
+        assert!(!arena.robots[1].alive);
+        assert_eq!(regs(&arena, 0).kills, 1);
+    }
+
+    #[test]
+    fn lasers_hit_the_ranged_robot_a_chronon_later() {
+        let mut arena = sensing(&store_op(Register::Laser, 30), &[(250, 150)], (150, 150));
+        arena.robots[0].hardware.lasers = 1;
+        arena.step();
+        assert_eq!(regs(&arena, 0).energy, 70);
+        let s = shots(&arena);
+        // On RADAR at the target less the turret offset (10 right).
+        assert_eq!(
+            (s[0].kind, s[0].x, s[0].y),
+            (
+                ShotKind::Hit(super::super::shots::Hit::Damage(1)),
+                240.0,
+                150.0
+            )
+        );
+        let before = regs(&arena, 1).damage;
+        arena.step();
+        assert_eq!(regs(&arena, 1).damage, before - 6);
+    }
+
+    #[test]
+    fn lasers_and_drones_need_a_target() {
+        let mut arena = sensing(&store_op(Register::Drone, 30), &[(50, 50)], (150, 150));
+        arena.robots[0].hardware.drones = 1;
+        arena.step();
+        assert_eq!(regs(&arena, 0).energy, 100);
+        assert!(shots(&arena).is_empty());
+
+        let mut arena = sensing(&store_op(Register::Drone, 30), &[(250, 150)], (150, 150));
+        arena.robots[0].hardware.drones = 1;
+        arena.step();
+        let s = shots(&arena);
+        assert_eq!(
+            (s[0].kind, s[0].target, s[0].power, s[0].fire_time),
+            (ShotKind::Drone, 1, 15, 100)
+        );
+    }
+
+    #[test]
+    fn bullet_fires_one_normal_bullet_from_explosive_hardware() {
+        let mut code = store_op(Register::Bullet, 10).to_vec();
+        code.extend(store_op(Register::Fire, 10));
+        let mut arena = sensing(&code, &[(50, 50)], (150, 150));
+        arena.robots[0].processor_speed = 50;
+        arena.robots[0].registers.bullet_mode = 2;
+        arena.step();
+        let kinds: Vec<_> = shots(&arena).iter().map(|s| s.kind).collect();
+        assert_eq!(kinds, vec![ShotKind::Bullet, ShotKind::ExplosiveBullet]);
+    }
+
+    #[test]
+    fn the_turret_tip_follows_aim_and_moves() {
+        let mut code = store_op(Register::Aim, 0).to_vec();
+        code.extend(store_op(Register::MoveX, 5));
+        let mut arena = sensing(&code, &[(50, 50)], (150, 150));
+        arena.step();
+        let r = regs(&arena, 0);
+        assert_eq!((r.turret_x, r.turret_y), (155, 140));
     }
 }

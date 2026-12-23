@@ -7,6 +7,7 @@
 //! RoboWar 5's `Combat()` (`MainWindow.frm`).
 
 use super::robot::RobotHardware;
+use super::sensors::{cosine, sine};
 use super::vm::{Register, VmErrorKind};
 
 /// What the VM needs from the robot's body and the arena to run `STORE` and
@@ -82,6 +83,15 @@ pub struct Registers {
     /// HISTORY entries 1–50 (index 0 is unused). 1–30 are written by the
     /// game, 31–50 by the robot.
     pub history: [i32; HISTORY_SIZE + 1],
+    /// The tip of the turret (VB's `TurretX2` / `TurretY2`), 10 pixels out
+    /// along AIM. It follows the robot's moves with a few of VB's quirks, and
+    /// places a laser hit on RADAR.
+    pub turret_x: i32,
+    pub turret_y: i32,
+    /// The bullet hardware, as VB keeps it during a battle: 0 rubber, 1
+    /// normal, 2 explosive, and 20 for explosive hardware whose next bullet
+    /// is a normal one (set by BULLET').
+    pub bullet_mode: u8,
     /// Whether the robot used MOVEX / MOVEY this chronon.
     pub moved: bool,
     /// Whether the robot fired a weapon this chronon.
@@ -112,6 +122,9 @@ impl Default for Registers {
             history_param: 1,
             probe: Register::Damage,
             history: [0; HISTORY_SIZE + 1],
+            turret_x: 0,
+            turret_y: 0,
+            bullet_mode: 0,
             moved: false,
             fired: false,
             move_and_shoot_allowed: false,
@@ -148,6 +161,7 @@ impl Registers {
             energy: i32::from(hardware.energy),
             max_energy: i32::from(hardware.energy),
             damage: i32::from(hardware.damage),
+            bullet_mode: hardware.bullets,
             // RoboWar 5 starts every turret pointing right.
             aim: 90,
             id,
@@ -177,8 +191,15 @@ impl Registers {
         if self.fired && !self.move_and_shoot_allowed {
             return;
         }
-        let pos = if horizontal { &mut self.x } else { &mut self.y };
+        // VB clamps the robot before shifting the turret tip, so at the edge
+        // the tip moves the full distance.
+        let (pos, tip) = if horizontal {
+            (&mut self.x, &mut self.turret_x)
+        } else {
+            (&mut self.y, &mut self.turret_y)
+        };
         *pos = (*pos + delta).clamp(0, ARENA_MAX);
+        *tip += delta;
         self.moved = true;
     }
 
@@ -219,7 +240,13 @@ impl RobotIo for Registers {
 
     fn store(&mut self, reg: Register, value: i32) -> Result<(), VmErrorKind> {
         match reg {
-            Register::Aim => self.aim = wrap_aim(value),
+            Register::Aim => {
+                self.aim = wrap_aim(value);
+                self.turret_x =
+                    (f64::from(self.x) + 10.0 * sine(self.aim)).round_ties_even() as i32;
+                self.turret_y =
+                    (f64::from(self.y) - 10.0 * cosine(self.aim)).round_ties_even() as i32;
+            }
             Register::Look => self.look = wrap_angle(value),
             Register::Scan => self.scan = wrap_angle(value),
             Register::SpeedX => self.set_speed(value, true),

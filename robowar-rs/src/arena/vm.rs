@@ -503,6 +503,9 @@ pub enum VmErrorKind {
     NearestTooFast,
     /// PROBE used without probe hardware (`BuggyProbes`).
     ProbesNotEnabled,
+    /// A weapon the robot does not have (`BuggyMissiles`, `BuggyStunners`,
+    /// ...): the hardware name as VB spells it, such as "TacNukes".
+    NotEnabled(&'static str),
     /// CHANNEL set outside 1–10 (`BuggyChannel`).
     InvalidChannel,
     /// An instruction or register this implementation does not support yet.
@@ -552,6 +555,7 @@ impl std::fmt::Display for VmError {
                 write!(f, "Processor speed to high to use NEAREST")
             }
             VmErrorKind::ProbesNotEnabled => write!(f, "Probes not enabled."),
+            VmErrorKind::NotEnabled(what) => write!(f, "{what} not enabled."),
             VmErrorKind::InvalidChannel => {
                 write!(f, "Invalid channel (Channels ranges from 1 to 10)")
             }

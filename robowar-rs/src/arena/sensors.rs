@@ -19,11 +19,11 @@ fn table_angle(deg: i32) -> f64 {
     f64::from(d) * PIO
 }
 
-fn sine(deg: i32) -> f64 {
+pub(crate) fn sine(deg: i32) -> f64 {
     table_angle(deg).sin()
 }
 
-fn cosine(deg: i32) -> f64 {
+pub(crate) fn cosine(deg: i32) -> f64 {
     table_angle(deg).cos()
 }
 
