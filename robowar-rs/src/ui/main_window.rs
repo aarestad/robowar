@@ -16,6 +16,7 @@ use crate::config::{Preferences, load_preferences, save_preferences};
 use crate::roster::{self, Entry, Roster};
 use crate::ui::about::create_about_window;
 use crate::ui::arena_view::{self, RobotIcons};
+use crate::ui::dialogs;
 use crate::ui::drafting_board::create_drafting_board;
 use crate::ui::hardware::create_hardware_window;
 use crate::ui::tutorial::create_tutorial_window;
@@ -954,57 +955,6 @@ fn choose_save_path(
     });
 }
 
-/// Asks for a robot's new name.
-fn ask_name(parent: &gtk::ApplicationWindow, current: &str, on_ok: impl Fn(String) + 'static) {
-    let dialog = gtk::Window::builder()
-        .title("Rename Robot")
-        .transient_for(parent)
-        .modal(true)
-        .resizable(false)
-        .build();
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    for m in [8, 12] {
-        content.set_margin_top(m);
-        content.set_margin_bottom(m);
-    }
-    content.set_margin_start(12);
-    content.set_margin_end(12);
-    content.append(&gtk::Label::new(Some(&format!(
-        "Please enter the new name for '{current}'."
-    ))));
-    let entry = gtk::Entry::new();
-    entry.set_text(current);
-    entry.set_activates_default(true);
-    content.append(&entry);
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    buttons.set_halign(gtk::Align::End);
-    let cancel = gtk::Button::with_label("Cancel");
-    let ok = gtk::Button::with_label("Rename");
-    ok.add_css_class("suggested-action");
-    buttons.append(&cancel);
-    buttons.append(&ok);
-    content.append(&buttons);
-    dialog.set_child(Some(&content));
-    dialog.set_default_widget(Some(&ok));
-    {
-        let dialog = dialog.clone();
-        cancel.connect_clicked(move |_| dialog.close());
-    }
-    {
-        let dialog = dialog.clone();
-        let entry = entry.clone();
-        ok.connect_clicked(move |_| {
-            let name = entry.text().trim().to_string();
-            dialog.close();
-            if !name.is_empty() {
-                on_ok(name);
-            }
-        });
-    }
-    dialog.present();
-    entry.grab_focus();
-}
-
 /// The File menu: New, Load, Duplicate, Save As, Close, Rename and Delete,
 /// working on robot files as RoboWar 5 does.
 fn connect_file_actions(shared: &Shared, window: &gtk::ApplicationWindow) {
@@ -1116,43 +1066,52 @@ fn connect_file_actions(shared: &Shared, window: &gtk::ApplicationWindow) {
                 return;
             };
             let (shared, parent) = (shared.clone(), window.clone());
-            ask_name(&window, &entry.robot.name.clone(), move |name| {
-                let rename = {
-                    let (shared, parent, name) = (shared.clone(), parent.clone(), name.clone());
-                    move || {
-                        let renamed = shared.0.borrow_mut().roster.rename_selected(&name);
-                        match renamed {
-                            Ok(()) => {
-                                shared.0.borrow_mut().sync_names();
-                                rebuild_roster(&shared);
+            let current = entry.robot.name.clone();
+            dialogs::prompt(
+                &window,
+                "Rename Robot",
+                &format!("Please enter the new name for '{current}'."),
+                &current,
+                "Rename",
+                move |name| {
+                    let rename = {
+                        let (shared, parent, name) = (shared.clone(), parent.clone(), name.clone());
+                        move || {
+                            let renamed = shared.0.borrow_mut().roster.rename_selected(&name);
+                            match renamed {
+                                Ok(()) => {
+                                    shared.0.borrow_mut().sync_names();
+                                    rebuild_roster(&shared);
+                                }
+                                Err(e) => show_error(&parent, "Could not rename the robot", &e),
                             }
-                            Err(e) => show_error(&parent, "Could not rename the robot", &e),
+                        }
+                    };
+                    if name == entry.robot.name {
+                        return;
+                    }
+                    // Ask before replacing another robot's file (a change of
+                    // case only is the same file).
+                    if let Some(old) = &entry.path {
+                        match roster::rename_target(old, &name) {
+                            Err(e) => return show_error(&parent, "Could not rename the robot", &e),
+                            Ok(target)
+                                if target.exists()
+                                    && !name.eq_ignore_ascii_case(&entry.robot.name) =>
+                            {
+                                return confirm(
+                                    &parent,
+                                    &format!("Do you want to replace {name}?"),
+                                    "Replace",
+                                    rename,
+                                );
+                            }
+                            Ok(_) => {}
                         }
                     }
-                };
-                if name == entry.robot.name {
-                    return;
-                }
-                // Ask before replacing another robot's file (a change of
-                // case only is the same file).
-                if let Some(old) = &entry.path {
-                    match roster::rename_target(old, &name) {
-                        Err(e) => return show_error(&parent, "Could not rename the robot", &e),
-                        Ok(target)
-                            if target.exists() && !name.eq_ignore_ascii_case(&entry.robot.name) =>
-                        {
-                            return confirm(
-                                &parent,
-                                &format!("Do you want to replace {name}?"),
-                                "Replace",
-                                rename,
-                            );
-                        }
-                        Ok(_) => {}
-                    }
-                }
-                rename();
-            });
+                    rename();
+                },
+            );
         });
     }
     {

@@ -158,7 +158,7 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 - [x] Count Instructions for the selection
 - [x] Open the **selected** robot (click it in the roster), modal over the main window; a successful compile replaces the robot in the roster and rebuilds the arena
 - [x] Save the compiled robot to its `.rwr` file, as VB does on compile, and refresh every copy of that file in the roster (`RefreshCode`)
-- [ ] Undo, Cut, Copy, Paste, Select All, Find, Find Next, Find Instruction (Replace would improve on VB)
+- [x] Edit menu with VB's shortcuts: Undo/Redo, Cut, Copy, Paste, Select All; Find (⌘F), Find Next (⌘G), Replace and Replace All (find bar, case-insensitive and wrapping like VB's RichTextBox, `text_search.rs`); Find Instruction (⌘H) selects the token behind machine-code instruction n (`compiler::instruction_span`); Count Instructions (⌘I), Compile (⌘K), Close and Compile (⌘W)
 - [ ] Syntax colouring, font settings, auto-compile, print with line numbers
 - [ ] Macros menu (load from `resources/macros/`) and Beginners menu
 

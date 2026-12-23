@@ -452,6 +452,15 @@ pub fn compile_unchecked(source: &str) -> Result<Compiled, CompileError> {
     compile_with(source, false)
 }
 
+/// Where instruction `n` of the compiled robot comes from in `source`
+/// (the Drafting Board's Find Instruction, VB's `SearchInst`). Both
+/// instructions of a recalled variable point at its name. `None` if the
+/// source doesn't compile or has fewer instructions; the final `END` has an
+/// empty span at the end of the text.
+pub fn instruction_span(source: &str, n: usize) -> Option<Span> {
+    compile_unchecked(source).ok()?.spans.get(n).copied()
+}
+
 fn compile_with(source: &str, strict: bool) -> Result<Compiled, CompileError> {
     // Step 3: recalls and aliases.
     let mut entries: Vec<Token> = Vec::new();
@@ -800,6 +809,21 @@ mod tests {
         assert_eq!(c.spans[0], Span { start: 0, end: 3 });
         assert_eq!(c.spans[1], Span { start: 0, end: 3 });
         assert_eq!(c.spans[2], Span { start: 4, end: 5 });
+    }
+
+    #[test]
+    fn instruction_span_finds_the_token_behind_an_instruction() {
+        let src = "main: aim 5 + aim' store\nmain jump";
+        // 0 AIM' 1 RECALL 2 5 3 + 4 AIM' 5 STORE 6 main 7 JUMP 8 END
+        let text = |n| instruction_span(src, n).map(|s| &src[s.start..s.end]);
+        assert_eq!(text(0), Some("aim"));
+        assert_eq!(text(1), Some("aim"));
+        assert_eq!(text(2), Some("5"));
+        assert_eq!(text(5), Some("store"));
+        assert_eq!(text(6), Some("main"));
+        assert_eq!(text(7), Some("jump"));
+        assert_eq!(text(8), Some(""));
+        assert_eq!(text(9), None);
     }
 
     #[test]
