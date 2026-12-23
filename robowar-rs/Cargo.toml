@@ -9,6 +9,7 @@ description = "RoboWar 5 - Robot Battle Simulation Game"
 [dependencies]
 gtk4 = { version = "0.11", features = ["v4_12"] }
 gio = "0.22"
+pangocairo = "0.22"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

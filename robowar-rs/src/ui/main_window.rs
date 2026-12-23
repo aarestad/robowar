@@ -603,28 +603,41 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
             let Some(window) = window.upgrade() else {
                 return;
             };
-            let (i, robot) = {
+            let (i, robot, prefs) = {
                 let b = shared.0.borrow();
                 let Some(i) = b.roster.selected else { return };
-                (i, b.roster.entries[i].robot.clone())
+                (i, b.roster.entries[i].robot.clone(), b.prefs.clone())
             };
             // The board is modal, so the roster can't change under it and
             // `i` still names this robot when a compile comes back.
             let on_compile_shared = shared.clone();
+            let on_prefs_shared = shared.clone();
             let parent = window.clone();
-            create_drafting_board(&window, robot, move |compiled| {
-                // As in VB, a compile saves the robot file.
-                let saved = {
-                    let mut b = on_compile_shared.0.borrow_mut();
-                    let saved = b.roster.store_compiled(i, compiled.clone());
-                    b.rebuild_arena();
-                    saved
-                };
-                if let Err(e) = saved {
-                    show_error(&parent, "Could not save the robot", &e);
-                }
-                refresh(&on_compile_shared);
-            })
+            let on_prefs = move |prefs: &Preferences| {
+                let mut b = on_prefs_shared.0.borrow_mut();
+                b.prefs = prefs.clone();
+                b.save_preferences();
+            };
+            create_drafting_board(
+                &window,
+                robot,
+                prefs,
+                move |compiled| {
+                    // As in VB, compiling or closing the board saves the robot
+                    // file.
+                    let saved = {
+                        let mut b = on_compile_shared.0.borrow_mut();
+                        let saved = b.roster.store_compiled(i, compiled.clone());
+                        b.rebuild_arena();
+                        saved
+                    };
+                    if let Err(e) = saved {
+                        show_error(&parent, "Could not save the robot", &e);
+                    }
+                    refresh(&on_compile_shared);
+                },
+                on_prefs,
+            )
             .present();
         });
     }

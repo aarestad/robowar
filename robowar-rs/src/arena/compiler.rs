@@ -452,6 +452,49 @@ pub fn compile_unchecked(source: &str) -> Result<Compiled, CompileError> {
     compile_with(source, false)
 }
 
+/// What the Drafting Board's syntax colouring marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Highlight {
+    /// `{...}` and `#` comments, by the compiler's own rules.
+    Comment,
+    /// Label definitions (tokens with a `:`).
+    Label,
+}
+
+/// The parts of `source` to colour, in order (VB colours comments and
+/// labels; everything else stays black).
+pub fn highlights(source: &str) -> Vec<(Span, Highlight)> {
+    let kept = strip_hash_comments(&strip_braces(source));
+    let mut is_code = vec![false; source.len()];
+    for (pos, c) in kept.iter().flatten() {
+        is_code[*pos..*pos + c.len_utf8()].fill(true);
+    }
+    let mut out: Vec<(Span, Highlight)> = Vec::new();
+    for (i, c) in source.char_indices() {
+        if is_code[i] || c.is_whitespace() {
+            continue;
+        }
+        let end = i + c.len_utf8();
+        match out.last_mut() {
+            // Join with the previous comment if only whitespace is between.
+            Some((span, Highlight::Comment))
+                if source[span.end..i].chars().all(char::is_whitespace) =>
+            {
+                span.end = end
+            }
+            _ => out.push((Span { start: i, end }, Highlight::Comment)),
+        }
+    }
+    out.extend(
+        tokenize(source)
+            .into_iter()
+            .filter(|t| t.text.contains(':'))
+            .map(|t| (t.span, Highlight::Label)),
+    );
+    out.sort_by_key(|(span, _)| span.start);
+    out
+}
+
 /// Where instruction `n` of the compiled robot comes from in `source`
 /// (the Drafting Board's Find Instruction, VB's `SearchInst`). Both
 /// instructions of a recalled variable point at its name. `None` if the
@@ -809,6 +852,26 @@ mod tests {
         assert_eq!(c.spans[0], Span { start: 0, end: 3 });
         assert_eq!(c.spans[1], Span { start: 0, end: 3 });
         assert_eq!(c.spans[2], Span { start: 4, end: 5 });
+    }
+
+    #[test]
+    fn highlights_comments_and_labels() {
+        let src = "{a {b} c} main: 1 # note: x\nloop: {x}jump";
+        let marks: Vec<(&str, Highlight)> = highlights(src)
+            .into_iter()
+            .map(|(s, h)| (&src[s.start..s.end], h))
+            .collect();
+        assert_eq!(
+            marks,
+            vec![
+                ("{a {b} c}", Highlight::Comment),
+                ("main:", Highlight::Label),
+                ("# note: x", Highlight::Comment),
+                ("loop:", Highlight::Label),
+                ("{x}", Highlight::Comment),
+            ]
+        );
+        assert!(highlights("").is_empty());
     }
 
     #[test]

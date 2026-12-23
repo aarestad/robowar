@@ -32,6 +32,11 @@ pub struct Preferences {
     pub change_resolution: bool,
     pub speed_constant: f32,
     pub auto_no_sound: bool,
+    /// The Drafting Board's font, as a Pango font description such as
+    /// "Monospace 11" (VB kept it in `DraftPrefs.cfg`). `None` is the
+    /// default monospace font.
+    #[serde(default)]
+    pub draft_font: Option<String>,
 }
 
 impl Default for Preferences {
@@ -57,6 +62,7 @@ impl Default for Preferences {
             change_resolution: false,
             speed_constant: 1.0,
             auto_no_sound: false,
+            draft_font: None,
         }
     }
 }
@@ -124,6 +130,7 @@ pub fn convert_cfg_to_json(cfg_path: &Path, json_path: &Path) -> Result<Preferen
         change_resolution: read_bool(&mut file, 12000)?,
         speed_constant: read_f32(&mut file, 12500)?,
         auto_no_sound: read_bool(&mut file, 13000)?,
+        draft_font: None,
     };
 
     let json =
