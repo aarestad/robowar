@@ -28,14 +28,15 @@ pub struct RobotHardware {
 
 impl Default for RobotHardware {
     fn default() -> Self {
+        // `Standard.RWR`'s hardware.
         Self {
             energy: 100,
-            damage: 0,
-            shield: 0,
-            processor: 1,
-            nne: 1,
-            turret: 0,
-            bullets: 10,
+            damage: 100,
+            shield: 50,
+            processor: 15,
+            nne: 0,
+            turret: 1,
+            bullets: 1,
             missiles: 0,
             tac_nukes: 0,
             hellbores: 0,

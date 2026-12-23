@@ -7,7 +7,7 @@
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 
-use crate::arena::robot::{Robot, read_robot_file, save_robot_file};
+use crate::arena::robot::{Robot, RobotHardware, read_robot_file, save_robot_file};
 
 /// RoboWar 5 battles hold up to six robots.
 pub const MAX_ROBOTS: usize = 6;
@@ -88,6 +88,27 @@ impl Roster {
     pub fn duplicate_selected(&mut self) -> Option<usize> {
         let entry = self.selected_entry()?.clone();
         self.add(entry)
+    }
+
+    /// Gives robot `i` new hardware from the Hardware Store and saves it to
+    /// its file. Every other copy of the same file gets the same hardware
+    /// (VB's `SkrivHardware` and `RefreshHW`). Returns whether the robot was
+    /// written to a file.
+    pub fn store_hardware(&mut self, i: usize, hardware: RobotHardware) -> std::io::Result<bool> {
+        let Some(entry) = self.entries.get_mut(i) else {
+            return Ok(false);
+        };
+        entry.robot.hardware = hardware.clone();
+        let Some(path) = entry.path.clone() else {
+            return Ok(false);
+        };
+        for other in &mut self.entries {
+            if other.path.as_deref() == Some(path.as_path()) {
+                other.robot.hardware = hardware.clone();
+            }
+        }
+        save_robot_file(&path, &self.entries[i].robot)?;
+        Ok(true)
     }
 
     /// Puts a freshly compiled robot in slot `i` and saves it to its file,
@@ -309,6 +330,32 @@ mod tests {
         assert_eq!(r.entries[1].robot.source, "1 2\r\n");
         assert_ne!(r.entries[2].robot.code, vec![1, 2, 20110]);
         assert_eq!(read_robot_file(&path).unwrap().code, vec![1, 2, 20110]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_hardware_is_saved_and_shared_with_duplicates() {
+        let dir = temp_dir("hardware");
+        let path = dir.join("Bot.RWR");
+        let mut r = Roster::default();
+        r.add(new_robot(&standard(), &path).unwrap());
+        r.duplicate_selected();
+        r.add(named("other"));
+        let hw = RobotHardware {
+            energy: 150,
+            lasers: 1,
+            ..RobotHardware::default()
+        };
+        assert!(r.store_hardware(0, hw.clone()).unwrap());
+        assert_eq!(r.entries[1].robot.hardware, hw);
+        assert_ne!(r.entries[2].robot.hardware, hw);
+        let saved = read_robot_file(&path).unwrap();
+        assert_eq!(saved.hardware, hw);
+        assert_eq!(saved.code, r.entries[0].robot.code);
+
+        // A robot with no file only changes in memory.
+        assert!(!r.store_hardware(2, hw.clone()).unwrap());
+        assert_eq!(r.entries[2].robot.hardware, hw);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

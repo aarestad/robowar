@@ -11,7 +11,7 @@ use gtk::{gio, glib};
 use gtk4 as gtk;
 
 use crate::arena::engine::Arena;
-use crate::arena::robot::{Robot, load_sample_robots};
+use crate::arena::robot::load_sample_robots;
 use crate::config::{Preferences, load_preferences, save_preferences};
 use crate::roster::{self, Entry, Roster};
 use crate::ui::about::create_about_window;
@@ -233,6 +233,7 @@ struct View {
     rows: RefCell<Vec<Row>>,
     add_box: gtk::Box,
     edit_btn: gtk::Button,
+    hardware_btn: gtk::Button,
     file: FileActions,
 }
 
@@ -444,6 +445,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         rows: RefCell::new(Vec::new()),
         add_box,
         edit_btn: edit_btn.clone(),
+        hardware_btn: hardware_btn.clone(),
         file: file_actions,
     });
 
@@ -563,10 +565,36 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     tutorial_btn.connect_clicked(move |_| {
         create_tutorial_window(&app_clone).present();
     });
-    let app_clone2 = app.clone();
-    hardware_btn.connect_clicked(move |_| {
-        create_hardware_window(&app_clone2, Robot::default(), 9).present();
-    });
+    {
+        let shared = shared.clone();
+        let window = window.downgrade();
+        hardware_btn.connect_clicked(move |_| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let (i, robot) = {
+                let b = shared.0.borrow();
+                let Some(i) = b.roster.selected else { return };
+                (i, b.roster.entries[i].robot.clone())
+            };
+            // Modal, like the Drafting Board, so `i` stays valid.
+            let on_save_shared = shared.clone();
+            let parent = window.clone();
+            create_hardware_window(&window, &robot, move |hardware| {
+                let saved = {
+                    let mut b = on_save_shared.0.borrow_mut();
+                    let saved = b.roster.store_hardware(i, hardware);
+                    b.rebuild_arena();
+                    saved
+                };
+                if let Err(e) = saved {
+                    show_error(&parent, "Could not save the robot", &e);
+                }
+                refresh(&on_save_shared);
+            })
+            .present();
+        });
+    }
     {
         let shared = shared.clone();
         let window = window.downgrade();
@@ -705,6 +733,7 @@ fn refresh(shared: &Shared) {
     let has_file = b.roster.selected_entry().is_some_and(|e| e.path.is_some());
     view.add_box.set_sensitive(room);
     view.edit_btn.set_sensitive(selected);
+    view.hardware_btn.set_sensitive(selected);
     let f = &view.file;
     f.new.set_enabled(room);
     f.load.set_enabled(room);

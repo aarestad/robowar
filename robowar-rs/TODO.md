@@ -17,7 +17,7 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 | RoboTalk compiler and decompiler (`arena/compiler.rs`) | Done (P3); sample robots compile to the code VB stored |
 | Arena UI (`ui/arena_view.rs`, main window) | Battles run and are drawn; File menu works; robots drawn with their icons and the death animation; sound and History remain (P4) |
 | Drafting Board | Opens the selected robot (modal, as in VB), compiles into the roster and saves the `.rwr`, selects the bad token, counts instructions; editing features remain (P5) |
-| Hardware Store | Spin buttons with an invented point formula; results are thrown away (P5) |
+| Hardware Store | Done: VB's choices, points and classes, editing the selected robot and saving its `.rwr` (P5) |
 | Debugger, Tournament, Test Tourney, History, Icon, Results, file dialogs | Mock windows that **nothing opens**; none have working logic (P6, P7) |
 | Recording Studio | Doesn't exist (P5) |
 | Engine golden tests | Not written yet (Testing) |
@@ -146,11 +146,12 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 ## P5: Stations
 
 ### Hardware Store (§7)
-- [ ] Replace the free-form spin buttons with the real discrete choices and costs: energy 40/60/100/150 (0–3), damage 30/60/100/150 (0–3), shield 0/25/50/100 (0–3), processor 5/10/15/30/50 (0–4), bullets rubber/normal/explosive (0–2), checkboxes for missiles, TacNukes, hellbores, stunners, mines, lasers, drones and probes. Remove the invented formula in `calculate_points`
-- [ ] Check how `.rwr` encodes each field against `Hardware.frm` (raw value or option index)
-- [ ] Turret shape (line/dot/none)
-- [ ] Running point total plus class label (Little Leaguer, Mortal, Titan, Australian Rules)
-- [ ] Edit the **selected** robot and save the result back (the window currently edits a throwaway `Robot::default()`)
+- [x] The real discrete choices and costs (`arena/hardware.rs`, `ui/hardware.rs`): energy 40/60/100/150 (0–3), damage 30/60/100/150 (0–3), shield Zilch/25/50/100 (0–3), processor 5/10/15/30/50 (0–4), bullets rubber/normal/explosive (0–2), checkboxes for missiles, TacNukes, hellbores, stunners, mines, lasers, drones and probes (1 each). Drones are stored as 2 when the code never uses `DRONE'`, as in VB
+- [x] `.rwr` stores the chosen values themselves (energy 150, processor 30, ...), not option indexes; checked against all 13 samples. Bullets or turret above 2 are reset to 1 with a message, as in VB's `Form_Activate`
+- [x] Turret shape (line/dot/none)
+- [x] Running point total plus class label (Little Leaguer 0–2, Mortal 3–9, Titan 10–23; "Australian Ruler" / "23 >" above the store's values, "?" between them)
+- [x] Edit the **selected** robot (modal) and save the result to its `.rwr` and every copy in the roster (`SkrivHardware`). Cancel, Escape and the close button ask before dropping changes (VB saved on close)
+- [ ] VB's F2/F4/F5 keys (save, then open the Drafting Board, Icon Factory or Recording Studio)
 
 ### Drafting Board (§10)
 - [x] Compile the buffer into the robot (P3), with the code length shown and the bad token selected on an error

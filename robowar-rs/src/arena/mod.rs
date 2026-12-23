@@ -15,6 +15,8 @@ pub mod rng;
 
 pub mod sensors;
 
+pub mod hardware;
+
 pub mod icon_state;
 
 pub mod shots;
