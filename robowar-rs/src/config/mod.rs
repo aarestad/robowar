@@ -139,19 +139,17 @@ pub fn convert_cfg_to_json(cfg_path: &Path, json_path: &Path) -> Result<Preferen
     Ok(prefs)
 }
 
-#[allow(dead_code)]
+/// Loads `preferences.json` from `config_dir`, or failing that the bundled
+/// `MainPrefs.json` (converted from RoboWar 5's `MainPrefs.cfg`), or the
+/// defaults.
 pub fn load_preferences(config_dir: &Path) -> Preferences {
-    let json_path = config_dir.join("preferences.json");
-
-    if json_path.exists() {
-        if let Ok(content) = fs::read_to_string(&json_path) {
-            if let Ok(prefs) = serde_json::from_str(&content) {
-                return prefs;
-            }
-        }
-    }
-
-    Preferences::default()
+    ["preferences.json", "MainPrefs.json"]
+        .iter()
+        .find_map(|name| {
+            let content = fs::read_to_string(config_dir.join(name)).ok()?;
+            serde_json::from_str(&content).ok()
+        })
+        .unwrap_or_default()
 }
 
 #[allow(dead_code)]

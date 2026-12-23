@@ -24,6 +24,7 @@ use super::scoring::{self, Killer, Outcome};
 use super::sensors::{self, Body, cosine, sine};
 use super::shots::{Shot, ShotKind, Shots, Victim};
 use super::vm::{Register, Vm, VmError, VmErrorKind};
+use crate::config::Preferences;
 
 /// Robots within this squared distance of each other are colliding.
 const COLLISION_DISTANCE_SQ: i32 = 400;
@@ -674,6 +675,18 @@ impl Arena {
         self.highest_to_lowest = !self.highest_to_lowest;
         self.replaying = true;
         self.begin(starts);
+    }
+
+    /// Takes the battle settings from the preferences. Like RoboWar 5's
+    /// menu items, three of the stored flags say the opposite of the
+    /// setting: `scoring_system` means Mac 4.5.2 scoring, `move_and_shoot`
+    /// means *Disallow* Move and Shoot, and `overload_enabled` means "Allow
+    /// < -200 Energy" (no overloading deaths).
+    pub fn apply_preferences(&mut self, prefs: &Preferences) {
+        self.standard_scoring = !prefs.scoring_system;
+        self.chronon_limit = prefs.chronon_limit;
+        self.move_and_shoot = !prefs.move_and_shoot;
+        self.overloading = !prefs.overload_enabled;
     }
 
     /// Clears every robot's score and HISTORY (VB's Reset History).
@@ -2003,5 +2016,29 @@ mod tests {
             assert!(arena.robots[1].bug().is_some());
             assert_eq!(arena.end_at, Some(end));
         }
+    }
+
+    #[test]
+    fn preferences_map_onto_the_battle_settings() {
+        let mut arena = Arena::new();
+        let prefs = Preferences {
+            scoring_system: true,
+            chronon_limit: true,
+            move_and_shoot: true,
+            overload_enabled: true,
+            ..Preferences::default()
+        };
+        arena.apply_preferences(&prefs);
+        assert!(!arena.standard_scoring && arena.chronon_limit);
+        assert!(!arena.move_and_shoot && !arena.overloading);
+        arena.apply_preferences(&Preferences {
+            scoring_system: false,
+            chronon_limit: false,
+            move_and_shoot: false,
+            overload_enabled: false,
+            ..prefs
+        });
+        assert!(arena.standard_scoring && !arena.chronon_limit);
+        assert!(arena.move_and_shoot && arena.overloading);
     }
 }

@@ -7,6 +7,7 @@ use gtk4 as gtk;
 
 use crate::arena::engine::Arena;
 use crate::arena::robot::{load_sample_robots, Robot};
+use crate::config::load_preferences;
 use crate::ui::about::create_about_window;
 use crate::ui::drafting_board::create_drafting_board;
 use crate::ui::hardware::create_hardware_window;
@@ -79,6 +80,9 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     toolbar.append(&status_label);
 
     let arena = Rc::new(RefCell::new(Arena::new()));
+    arena
+        .borrow_mut()
+        .apply_preferences(&load_preferences(&get_resources_path()));
 
     let arena_view = gtk::Box::new(gtk::Orientation::Vertical, 0);
     arena_view.set_size_request(ARENA_DRAW_SIZE, ARENA_DRAW_SIZE);

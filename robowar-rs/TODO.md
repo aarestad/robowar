@@ -107,19 +107,18 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [x] Energy regenerates +2 per chronon up to max; negative energy freezes the robot; optional death below −200 (overloading)
 - [x] Shield decay: ½ per chronon at or below max shield, 2 per chronon above it; cap 150
 - [x] Wall contact damage (x or y outside 10–290: 5 points, shield first, pushed back inside); robot-to-robot collisions (distance² ≤ 400) do 1 point to both once per chronon and undo the move (no kill credit)
-- [ ] No firing in a chronon that used MOVEX/MOVEY (toggleable)
+- [x] No firing in a chronon that used MOVEX/MOVEY, and no moving after firing (toggleable: Disallow Move and Shoot); the energy is still spent
 - [x] Weapon energy is capped at max energy (bullets, missiles, stunners, drones); lasers cap at current energy; hellbores, nukes and mines are not capped
 - [x] Weapons (`arena/shots.rs`, constants from `Combat()`): bullets (speed 12; rubber ½×, normal 1×, explosive: goes off 4 chronons after hitting, 2× within 45 px), missiles (speed 5, 2×), TacNukes (2× within 60 px after 10 chronons), hellbores (speed = energy, 4–20, zero the target's shield), stunners (speed 14, 1 chronon of stun per 4 energy), mines (arm after 10 chronons, 2×(energy−5)). As in VB, a hit lands a chronon later and shows on RADAR meanwhile; bullets and stunners also hit robots they jump over
 - [x] VB-only weapons: lasers (`energy \ 5` to the ranged robot, landing next chronon), drones (chase the ranged robot for 100 chronons; shot down by bullets, missiles and hellbores within ~7 px, and by blasts), MegaNuke (1.5× within 60 px after 20 chronons). The turret tip (`TurretX2`) is tracked for where a laser hit shows on RADAR
 - [x] Using a weapon without the matching hardware is an error ("Missiles not enabled.", ...; NUKE and MEGANUKE both need TacNukes)
-- [ ] Shields absorb damage before it reaches the damage rating
+- [x] Shields absorb damage before it reaches the damage rating (shots, blasts, walls and collisions)
 - [x] Kill credit at death (`last_hitter`, not for wall/collision deaths, suicides or teammates); shots must set `last_hitter`
 - [x] Scoring at the end of the battle (`arena/scoring.rs`): survival points for duels, free-for-alls, group rounds (3-2-1 with VB's tie handling) and teams (10 for a surviving leader in six-robot teams; an overload costs the team, and as in VB the next team too), plus kills, less kills taken back by Standard or Mac 4.5.2 rules. Mac scoring also ends the battle 1–2 chronons sooner after a bug or overload death. Totals in `RobotState::score`; `Arena::reset_history` clears them
-- [ ] Wire the preferences (scoring system, overloading, Move and Shoot, chronon limit) into `Arena` from the UI
+- [x] Preferences (scoring system, chronon limit, Disallow Move and Shoot, Allow < −200 Energy) applied to `Arena` with VB's inverted flags (`Arena::apply_preferences`); the main window loads them from `resources/` (`preferences.json`, else the bundled `MainPrefs.json`)
 - [x] Death statuses: Dead, Buggy and Overloaded, each with a time
 - [x] Battle end: 20 chronons after the last robot or team is left standing (VB's HowManyLeft rules, including the one-robot case); optional 1500-chronon limit
 - [x] Deterministic RNG with a seed: VB6's own `Rnd` LCG (`arena/rng.rs`); `Arena::repeat` replays the same placement and RANDOM values
-- [ ] Debugged robot executes last each chronon (matches the VB behaviour)
 
 ## P3: RoboTalk compiler (§2, §10)
 
@@ -181,6 +180,7 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [ ] Decompiled code with the current instruction, the top of the stack, registers and interrupt state
 - [ ] Step, Chronon, Go (Stop Debugging), Terminate; add Pause and the G/P/C/S keys (VB lacked these)
 - [ ] Break on the `DEBUG` instruction; show the crashing instruction
+- [ ] Pause inside the debugged robot's own turn, as VB does (it keeps its place in the 1..N / N..1 order; VB does not move it to the end)
 - [ ] Repeat and Debug before crash (replay to chronon N)
 
 ## P7: History, tournaments, testing (§4 History, §9)
