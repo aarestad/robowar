@@ -15,8 +15,8 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 | RoboTalk VM (`arena/vm.rs`, `registers.rs`, `interrupts.rs`) | Done (P0, P1) |
 | Battle engine (`arena/engine.rs`, `sensors.rs`, `shots.rs`, `scoring.rs`, `rng.rs`) | Done (P2), with preferences applied |
 | RoboTalk compiler and decompiler (`arena/compiler.rs`) | Done (P3); sample robots compile to the code VB stored |
-| Arena UI (`ui/arena_view.rs`, main window) | Battles run and are drawn; roster, icons, sound and debug items remain (P4) |
-| Drafting Board | Opens the selected robot (modal, as in VB), compiles into the roster, selects the bad token, counts instructions; doesn't save to `.rwr` yet, and editing features remain (P5) |
+| Arena UI (`ui/arena_view.rs`, main window) | Battles run and are drawn; File menu (New, Load, Duplicate, Save As, Close, Rename, Delete) works; icons, sound and death animation remain (P4) |
+| Drafting Board | Opens the selected robot (modal, as in VB), compiles into the roster and saves the `.rwr`, selects the bad token, counts instructions; editing features remain (P5) |
 | Hardware Store | Spin buttons with an invented point formula; results are thrown away (P5) |
 | Debugger, Tournament, Test Tourney, History, Icon, Results, file dialogs | Mock windows that **nothing opens**; none have working logic (P6, P7) |
 | Recording Studio | Doesn't exist (P5) |
@@ -130,7 +130,7 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 - [x] Draw the arena (300×300, scaled; `ui/arena_view.rs`): VB's shot visuals (missile lines, hellbore and hit dots, stunner crosses, growing blast rings, mine rings, laser beams), robots as numbered discs with a shield ring and the turret line/dot/none
 - [ ] Robot icons from the `.rwr` files in place of the discs
 - [x] Animation loop at the chosen speed (Slowest 2, Slower 12, Slow 30, Normal 70 chronons/second; Fast; No Display and Ultra skip drawing), saved as VB's `battle_speed`
-- [ ] Roster of 6: up to 6 robots added from the bundled samples, with Remove; still to do: New, Load (real file chooser), Duplicate, Close, Save As, Rename, Delete
+- [x] Roster of 6 (`roster.rs`, File menu): New (copies `Standard.RWR`), Load (`gtk::FileDialog`), Duplicate (shares the file and team), Save As (adds the copy), Close, Rename (renames the file, asks before replacing), Delete (asks, deletes the file). Robots added from the bundled samples are unsaved copies until Save As, so compiling never changes the bundled files
 - [x] Each robot's energy and damage, or its death status; score; chronon counter; chronons per second
 - [x] Battle/Halt (Halt pauses), Step, End Battle
 - [x] Team assignment (None/1/2/3), locked during a battle
@@ -139,7 +139,6 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 - [ ] Show History (P7's History window)
 - [ ] Sound on/off; Auto No Sound
 - [x] Preference toggles: 1500-chronon limit, Disallow Move and Shoot, Allow < −200 Energy, Mac scoring; saved to the user config folder through `config::save_preferences`
-- [ ] Deactivate DEBUG toggle
 - [ ] Drag robots while debugging
 - [ ] Death animation and sounds
 
@@ -156,7 +155,7 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 - [x] Compile the buffer into the robot (P3), with the code length shown and the bad token selected on an error
 - [x] Count Instructions for the selection
 - [x] Open the **selected** robot (click it in the roster), modal over the main window; a successful compile replaces the robot in the roster and rebuilds the arena
-- [ ] Save the compiled robot to its `.rwr` file, as VB does on compile (needs roster robots to remember their path; see P4 Load/Save As)
+- [x] Save the compiled robot to its `.rwr` file, as VB does on compile, and refresh every copy of that file in the roster (`RefreshCode`)
 - [ ] Undo, Cut, Copy, Paste, Select All, Find, Find Next, Find Instruction (Replace would improve on VB)
 - [ ] Syntax colouring, font settings, auto-compile, print with line numbers
 - [ ] Macros menu (load from `resources/macros/`) and Beginners menu
@@ -179,6 +178,7 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 - [ ] Decompiled code with the current instruction, the top of the stack, registers and interrupt state
 - [ ] Step, Chronon, Go (Stop Debugging), Terminate; add Pause and the G/P/C/S keys (VB lacked these)
 - [ ] Break on the `DEBUG` instruction; show the crashing instruction
+- [ ] Deactivate the "Debug" inst toggle (on by default, not saved): when off, a `DEBUG` instruction outside tournaments starts the debugger on that robot (`MainWindow.frm:5825`). Moved here from P4, since it does nothing without the debugger
 - [ ] Pause inside the debugged robot's own turn, as VB does (it keeps its place in the 1..N / N..1 order; VB does not move it to the end)
 - [ ] Repeat and Debug before crash (replay to chronon N)
 

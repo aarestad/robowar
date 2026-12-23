@@ -6,13 +6,14 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gtk::glib;
 use gtk::prelude::*;
+use gtk::{gio, glib};
 use gtk4 as gtk;
 
 use crate::arena::engine::Arena;
 use crate::arena::robot::{Robot, load_sample_robots};
 use crate::config::{Preferences, load_preferences, save_preferences};
+use crate::roster::{self, Entry, Roster};
 use crate::ui::about::create_about_window;
 use crate::ui::arena_view;
 use crate::ui::drafting_board::create_drafting_board;
@@ -20,8 +21,6 @@ use crate::ui::hardware::create_hardware_window;
 use crate::ui::tutorial::create_tutorial_window;
 
 const ARENA_DRAW_SIZE: i32 = 450;
-/// RoboWar 5 battles hold up to six robots.
-const MAX_ROBOTS: usize = 6;
 
 /// The `resources/` folder: next to the executable, or in the source tree
 /// when run with `cargo run`.
@@ -147,9 +146,9 @@ impl Speed {
 /// Everything the window's controls share.
 struct Battle {
     arena: Arena,
-    roster: Vec<Robot>,
-    /// The roster index of the selected robot, which Edit Code opens.
-    selected: Option<usize>,
+    /// The robots and the selected one, which Edit Code and the File menu
+    /// act on.
+    roster: Roster,
     prefs: Preferences,
     speed: Speed,
     /// Whether the timer is running the battle (Battle pressed, not Halt).
@@ -171,11 +170,18 @@ impl Battle {
         let teams: Vec<u8> = self.arena.robots.iter().map(|r| r.team).collect();
         self.arena = Arena::new();
         self.arena.apply_preferences(&self.prefs);
-        for (i, robot) in self.roster.iter().enumerate() {
+        for (i, robot) in self.roster.robots().enumerate() {
             self.arena.add_robot(robot);
             self.arena.robots[i].team = teams.get(i).copied().unwrap_or(0);
         }
         self.fought = false;
+    }
+
+    /// Copies the roster's names into the arena, keeping the scores.
+    fn sync_names(&mut self) {
+        for (state, robot) in self.arena.robots.iter_mut().zip(self.roster.robots()) {
+            state.name = robot.name.clone();
+        }
     }
 
     fn save_preferences(&self) {
@@ -218,6 +224,44 @@ struct View {
     rows: RefCell<Vec<Row>>,
     add_box: gtk::Box,
     edit_btn: gtk::Button,
+    file: FileActions,
+}
+
+/// RoboWar 5's File menu, as window actions.
+struct FileActions {
+    new: gio::SimpleAction,
+    load: gio::SimpleAction,
+    duplicate: gio::SimpleAction,
+    save_as: gio::SimpleAction,
+    close: gio::SimpleAction,
+    rename: gio::SimpleAction,
+    delete: gio::SimpleAction,
+}
+
+impl FileActions {
+    /// The actions, their File menu labels and their shortcuts (VB's,
+    /// except Save As and Rename, whose ^A and ^F mean Select All and Find
+    /// in GTK).
+    fn new(window: &gtk::ApplicationWindow, app: &gtk::Application) -> (Self, gio::Menu) {
+        let menu = gio::Menu::new();
+        let make = |name: &str, label: &str, accel: &str| {
+            let action = gio::SimpleAction::new(name, None);
+            window.add_action(&action);
+            menu.append(Some(label), Some(&format!("win.{name}")));
+            app.set_accels_for_action(&format!("win.{name}"), &[accel]);
+            action
+        };
+        let actions = Self {
+            new: make("new-robot", "New Robot", "<primary>n"),
+            load: make("load-robot", "Load Robot…", "<primary>o"),
+            duplicate: make("duplicate-robot", "Duplicate", "<primary>d"),
+            save_as: make("save-robot-as", "Save Robot As…", "<primary><shift>s"),
+            close: make("close-robot", "Close", "<primary>w"),
+            rename: make("rename-robot", "Rename Robot…", "F2"),
+            delete: make("delete-robot", "Delete Robot…", "<shift>Delete"),
+        };
+        (actions, menu)
+    }
 }
 
 struct Row {
@@ -241,8 +285,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     let prefs = initial_preferences();
     let battle = Rc::new(RefCell::new(Battle {
         arena: Arena::new(),
-        roster: Vec::new(),
-        selected: None,
+        roster: Roster::default(),
         speed: Speed::from_preference(prefs.battle_speed),
         prefs,
         playing: false,
@@ -275,6 +318,9 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
             .position(|&s| s == current_speed)
             .unwrap_or(3) as u32,
     );
+    let file_btn = gtk::MenuButton::builder().label("File").build();
+    let (file_actions, file_menu) = FileActions::new(&window, app);
+    file_btn.set_menu_model(Some(&file_menu));
     let options_btn = gtk::MenuButton::builder().label("Options").build();
     let reset_history_btn = gtk::Button::with_label("Reset History");
     let tutorial_btn = gtk::Button::with_label("Tutorial");
@@ -282,7 +328,8 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     let edit_btn = gtk::Button::with_label("Edit Code");
     let about_btn = gtk::Button::with_label("About");
     for w in [
-        battle_btn.upcast_ref::<gtk::Widget>(),
+        file_btn.upcast_ref::<gtk::Widget>(),
+        battle_btn.upcast_ref(),
         step_btn.upcast_ref(),
         end_btn.upcast_ref(),
         repeat_check.upcast_ref(),
@@ -344,7 +391,8 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     roster_box.add_css_class("boxed-list");
     sidebar.append(&roster_box);
 
-    // Adding a robot: the bundled robots, for now.
+    // Adding one of the bundled robots, as an unsaved copy (Load Robot opens
+    // a robot file).
     let samples = Rc::new(load_sample_robots(&get_resources_path().join("robots")));
     let add_box = gtk::Box::new(gtk::Orientation::Horizontal, 5);
     let sample_names: Vec<String> = samples.iter().map(|r| r.name.clone()).collect();
@@ -386,12 +434,13 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         rows: RefCell::new(Vec::new()),
         add_box,
         edit_btn: edit_btn.clone(),
+        file: file_actions,
     });
 
     {
         let shared: Shared = (battle.clone(), view.clone());
         roster_box.connect_row_selected(move |_, row| {
-            shared.0.borrow_mut().selected = row.map(|r| r.index() as usize);
+            shared.0.borrow_mut().roster.selected = row.map(|r| r.index() as usize);
             refresh(&shared);
         });
     }
@@ -425,7 +474,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
             halt(&shared);
             {
                 let mut b = shared.0.borrow_mut();
-                if b.roster.is_empty() {
+                if b.roster.entries.is_empty() {
                     return;
                 }
                 if !b.arena.running {
@@ -493,30 +542,20 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         let shared = shared.clone();
         let samples = samples.clone();
         add_btn.connect_clicked(move |_| {
-            let Some(robot) = samples.get(sample_drop.selected() as usize) else {
-                return;
-            };
-            halt(&shared);
-            {
-                let mut b = shared.0.borrow_mut();
-                if b.roster.len() >= MAX_ROBOTS {
-                    return;
-                }
-                b.roster.push(robot.clone());
-                b.selected = Some(b.roster.len() - 1);
-                b.rebuild_arena();
+            if let Some(robot) = samples.get(sample_drop.selected() as usize) {
+                add_entry(&shared, Entry::unsaved(robot.clone()), 0);
             }
-            rebuild_roster(&shared);
         });
     }
+    connect_file_actions(&shared, &window);
 
     let app_clone = app.clone();
     tutorial_btn.connect_clicked(move |_| {
-        create_tutorial_window(&app_clone).show();
+        create_tutorial_window(&app_clone).present();
     });
     let app_clone2 = app.clone();
     hardware_btn.connect_clicked(move |_| {
-        create_hardware_window(&app_clone2, Robot::default(), 9).show();
+        create_hardware_window(&app_clone2, Robot::default(), 9).present();
     });
     {
         let shared = shared.clone();
@@ -527,29 +566,31 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
             };
             let (i, robot) = {
                 let b = shared.0.borrow();
-                match b.selected.and_then(|i| Some((i, b.roster.get(i)?.clone()))) {
-                    Some(found) => found,
-                    None => return,
-                }
+                let Some(i) = b.roster.selected else { return };
+                (i, b.roster.entries[i].robot.clone())
             };
             // The board is modal, so the roster can't change under it and
             // `i` still names this robot when a compile comes back.
             let on_compile_shared = shared.clone();
+            let parent = window.clone();
             create_drafting_board(&window, robot, move |compiled| {
-                {
+                // As in VB, a compile saves the robot file.
+                let saved = {
                     let mut b = on_compile_shared.0.borrow_mut();
-                    if let Some(slot) = b.roster.get_mut(i) {
-                        *slot = compiled.clone();
-                        b.rebuild_arena();
-                    }
+                    let saved = b.roster.store_compiled(i, compiled.clone());
+                    b.rebuild_arena();
+                    saved
+                };
+                if let Err(e) = saved {
+                    show_error(&parent, "Could not save the robot", &e);
                 }
                 refresh(&on_compile_shared);
             })
-            .show();
+            .present();
         });
     }
     about_btn.connect_clicked(move |_| {
-        create_about_window().show();
+        create_about_window().present();
     });
 
     rebuild_roster(&shared);
@@ -561,7 +602,7 @@ fn play(shared: &Shared) {
     let (battle, view) = shared;
     {
         let mut b = battle.borrow_mut();
-        if b.roster.is_empty() {
+        if b.roster.entries.is_empty() {
             view.status.set_text("Add robots first");
             return;
         }
@@ -649,9 +690,19 @@ fn refresh(shared: &Shared) {
     view.battle_btn
         .set_label(if b.playing { "Halt" } else { "Battle" });
     let idle = !a.running;
-    view.add_box
-        .set_sensitive(idle && b.roster.len() < MAX_ROBOTS);
-    view.edit_btn.set_sensitive(idle && b.selected.is_some());
+    let room = idle && !b.roster.is_full();
+    let selected = idle && b.roster.selected.is_some();
+    let has_file = b.roster.selected_entry().is_some_and(|e| e.path.is_some());
+    view.add_box.set_sensitive(room);
+    view.edit_btn.set_sensitive(selected);
+    let f = &view.file;
+    f.new.set_enabled(room);
+    f.load.set_enabled(room);
+    f.duplicate.set_enabled(room && selected);
+    f.save_as.set_enabled(room && selected);
+    f.close.set_enabled(selected);
+    f.rename.set_enabled(selected);
+    f.delete.set_enabled(selected && has_file);
     for (row, robot) in view.rows.borrow().iter().zip(&a.robots) {
         let r = &robot.registers;
         row.status.set_text(&match &robot.death {
@@ -675,7 +726,7 @@ fn refresh(shared: &Shared) {
         } else {
             "Halted"
         });
-    } else if b.roster.is_empty() {
+    } else if b.roster.entries.is_empty() {
         view.status.set_text("Add robots, then press Battle");
     } else {
         view.status.set_text("Ready");
@@ -686,26 +737,31 @@ fn refresh(shared: &Shared) {
 fn rebuild_roster(shared: &Shared) {
     let (battle, view) = shared;
     // Removing rows clears the list's selection, so note it first.
-    let selected = battle.borrow().selected;
+    let selected = battle.borrow().roster.selected;
     while let Some(row) = view.roster_box.row_at_index(0) {
         view.roster_box.remove(&row);
     }
     let mut rows = Vec::new();
-    let names: Vec<(String, u8)> = {
+    let names: Vec<(String, u8, Option<std::path::PathBuf>)> = {
         let b = battle.borrow();
         b.arena
             .robots
             .iter()
-            .map(|r| (r.name.clone(), r.team))
+            .zip(&b.roster.entries)
+            .map(|(r, e)| (r.name.clone(), r.team, e.path.clone()))
             .collect()
     };
-    for (i, (name, team)) in names.into_iter().enumerate() {
+    for (i, (name, team, path)) in names.into_iter().enumerate() {
         let line = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 5);
         let name_label = gtk::Label::new(Some(&format!("{}. {name}", i + 1)));
         name_label.set_hexpand(true);
         name_label.set_halign(gtk::Align::Start);
         name_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        name_label.set_tooltip_text(Some(&match &path {
+            Some(p) => p.display().to_string(),
+            None => "Not saved to a file (use Save Robot As)".to_string(),
+        }));
         let team_drop = gtk::DropDown::from_strings(&["No team", "Team 1", "Team 2", "Team 3"]);
         team_drop.set_selected(u32::from(team));
         let remove = gtk::Button::with_label("Remove");
@@ -736,17 +792,7 @@ fn rebuild_roster(shared: &Shared) {
             remove.connect_clicked(move |_| {
                 {
                     let mut b = shared.0.borrow_mut();
-                    if i < b.roster.len() {
-                        b.roster.remove(i);
-                        b.selected = match b.selected {
-                            Some(s) if s == i => None,
-                            Some(s) if s > i => Some(s - 1),
-                            s => s,
-                        };
-                        // Keep the other robots' teams.
-                        b.arena.robots.remove(i);
-                        b.rebuild_arena();
-                    }
+                    close_robot(&mut b, i);
                 }
                 rebuild_roster(&shared);
             });
@@ -762,4 +808,337 @@ fn rebuild_roster(shared: &Shared) {
     let row = selected.and_then(|i| view.roster_box.row_at_index(i as i32));
     view.roster_box.select_row(row.as_ref());
     refresh(shared);
+}
+
+/// Takes robot `i` out of the roster, keeping the other robots' teams.
+fn close_robot(b: &mut Battle, i: usize) {
+    if b.roster.close(i).is_some() {
+        b.arena.robots.remove(i);
+        b.rebuild_arena();
+    }
+}
+
+/// Adds a robot to the roster and selects it.
+fn add_entry(shared: &Shared, entry: Entry, team: u8) {
+    halt(shared);
+    {
+        let mut b = shared.0.borrow_mut();
+        let Some(i) = b.roster.add(entry) else { return };
+        b.rebuild_arena();
+        b.arena.robots[i].team = team;
+    }
+    rebuild_roster(shared);
+}
+
+/// The selected robot's team.
+fn selected_team(b: &Battle) -> u8 {
+    b.roster
+        .selected
+        .and_then(|i| b.arena.robots.get(i))
+        .map_or(0, |r| r.team)
+}
+
+fn show_error(parent: &impl IsA<gtk::Window>, message: &str, error: &dyn std::fmt::Display) {
+    gtk::AlertDialog::builder()
+        .message(message)
+        .detail(error.to_string())
+        .modal(true)
+        .build()
+        .show(Some(parent));
+}
+
+/// Asks a yes/no question; `on_yes` runs if the user picks `yes`.
+fn confirm(
+    parent: &gtk::ApplicationWindow,
+    message: &str,
+    yes: &str,
+    on_yes: impl FnOnce() + 'static,
+) {
+    let dialog = gtk::AlertDialog::builder()
+        .message(message)
+        .buttons(["Cancel", yes])
+        .cancel_button(0)
+        .default_button(0)
+        .modal(true)
+        .build();
+    dialog.choose(Some(parent), None::<&gio::Cancellable>, move |answer| {
+        if answer == Ok(1) {
+            on_yes();
+        }
+    });
+}
+
+/// A file dialog that shows robot files.
+fn robot_file_dialog(title: &str) -> gtk::FileDialog {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("RoboWar robots"));
+    filter.add_suffix("rwr");
+    filter.add_suffix("RWR");
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+    gtk::FileDialog::builder()
+        .title(title)
+        .modal(true)
+        .filters(&filters)
+        .default_filter(&filter)
+        .build()
+}
+
+/// Shows a save dialog for a robot file and passes the chosen path, with
+/// `.RWR` added if needed, to `on_path`.
+fn choose_save_path(
+    parent: &gtk::ApplicationWindow,
+    title: &str,
+    initial_name: &str,
+    on_path: impl FnOnce(std::path::PathBuf) + 'static,
+) {
+    let dialog = robot_file_dialog(title);
+    dialog.set_initial_name(Some(&format!("{initial_name}.RWR")));
+    dialog.save(Some(parent), None::<&gio::Cancellable>, move |file| {
+        if let Some(path) = file.ok().and_then(|f| f.path()) {
+            on_path(roster::with_robot_extension(path));
+        }
+    });
+}
+
+/// Asks for a robot's new name.
+fn ask_name(parent: &gtk::ApplicationWindow, current: &str, on_ok: impl Fn(String) + 'static) {
+    let dialog = gtk::Window::builder()
+        .title("Rename Robot")
+        .transient_for(parent)
+        .modal(true)
+        .resizable(false)
+        .build();
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    for m in [8, 12] {
+        content.set_margin_top(m);
+        content.set_margin_bottom(m);
+    }
+    content.set_margin_start(12);
+    content.set_margin_end(12);
+    content.append(&gtk::Label::new(Some(&format!(
+        "Please enter the new name for '{current}'."
+    ))));
+    let entry = gtk::Entry::new();
+    entry.set_text(current);
+    entry.set_activates_default(true);
+    content.append(&entry);
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    buttons.set_halign(gtk::Align::End);
+    let cancel = gtk::Button::with_label("Cancel");
+    let ok = gtk::Button::with_label("Rename");
+    ok.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&ok);
+    content.append(&buttons);
+    dialog.set_child(Some(&content));
+    dialog.set_default_widget(Some(&ok));
+    {
+        let dialog = dialog.clone();
+        cancel.connect_clicked(move |_| dialog.close());
+    }
+    {
+        let dialog = dialog.clone();
+        let entry = entry.clone();
+        ok.connect_clicked(move |_| {
+            let name = entry.text().trim().to_string();
+            dialog.close();
+            if !name.is_empty() {
+                on_ok(name);
+            }
+        });
+    }
+    dialog.present();
+    entry.grab_focus();
+}
+
+/// The File menu: New, Load, Duplicate, Save As, Close, Rename and Delete,
+/// working on robot files as RoboWar 5 does.
+fn connect_file_actions(shared: &Shared, window: &gtk::ApplicationWindow) {
+    let f = &shared.1.file;
+    {
+        let (shared, window) = (shared.clone(), window.downgrade());
+        f.new.connect_activate(move |_, _| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let (shared, parent) = (shared.clone(), window.clone());
+            choose_save_path(&window, "New Robot", "New Robot", move |path| {
+                let template = get_resources_path().join("robots").join("Standard.RWR");
+                match roster::new_robot(&template, &path) {
+                    Ok(entry) => add_entry(&shared, entry, 0),
+                    Err(e) => show_error(&parent, "Could not create the robot", &e),
+                }
+            });
+        });
+    }
+    {
+        let (shared, window) = (shared.clone(), window.downgrade());
+        f.load.connect_activate(move |_, _| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let (shared, parent) = (shared.clone(), window.clone());
+            robot_file_dialog("Load Robot").open(
+                Some(&window),
+                None::<&gio::Cancellable>,
+                move |file| {
+                    let Some(path) = file.ok().and_then(|f| f.path()) else {
+                        return;
+                    };
+                    match Entry::load(&path) {
+                        Ok(entry) => add_entry(&shared, entry, 0),
+                        Err(e) => show_error(&parent, "Could not load the robot", &e),
+                    }
+                },
+            );
+        });
+    }
+    {
+        let shared = shared.clone();
+        f.duplicate.connect_activate(move |_, _| {
+            let (entry, team) = {
+                let b = shared.0.borrow();
+                let Some(entry) = b.roster.selected_entry() else {
+                    return;
+                };
+                (entry.clone(), selected_team(&b))
+            };
+            add_entry(&shared, entry, team);
+        });
+    }
+    {
+        let (shared, window) = (shared.clone(), window.downgrade());
+        f.save_as.connect_activate(move |_, _| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let Some(name) = shared
+                .0
+                .borrow()
+                .roster
+                .selected_entry()
+                .map(|e| e.robot.name.clone())
+            else {
+                return;
+            };
+            let (shared, parent) = (shared.clone(), window.clone());
+            choose_save_path(&window, "Save Robot As", &name, move |path| {
+                halt(&shared);
+                let saved = {
+                    let mut b = shared.0.borrow_mut();
+                    let team = selected_team(&b);
+                    let saved = b.roster.save_selected_as(&path);
+                    if let Ok(i) = saved {
+                        b.rebuild_arena();
+                        b.arena.robots[i].team = team;
+                    }
+                    saved
+                };
+                match saved {
+                    Ok(_) => rebuild_roster(&shared),
+                    Err(e) => show_error(&parent, "Could not save the robot", &e),
+                }
+            });
+        });
+    }
+    {
+        let shared = shared.clone();
+        f.close.connect_activate(move |_, _| {
+            {
+                let mut b = shared.0.borrow_mut();
+                let Some(i) = b.roster.selected else { return };
+                close_robot(&mut b, i);
+            }
+            rebuild_roster(&shared);
+        });
+    }
+    {
+        let (shared, window) = (shared.clone(), window.downgrade());
+        f.rename.connect_activate(move |_, _| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let Some(entry) = shared.0.borrow().roster.selected_entry().cloned() else {
+                return;
+            };
+            let (shared, parent) = (shared.clone(), window.clone());
+            ask_name(&window, &entry.robot.name.clone(), move |name| {
+                let rename = {
+                    let (shared, parent, name) = (shared.clone(), parent.clone(), name.clone());
+                    move || {
+                        let renamed = shared.0.borrow_mut().roster.rename_selected(&name);
+                        match renamed {
+                            Ok(()) => {
+                                shared.0.borrow_mut().sync_names();
+                                rebuild_roster(&shared);
+                            }
+                            Err(e) => show_error(&parent, "Could not rename the robot", &e),
+                        }
+                    }
+                };
+                if name == entry.robot.name {
+                    return;
+                }
+                // Ask before replacing another robot's file (a change of
+                // case only is the same file).
+                if let Some(old) = &entry.path {
+                    match roster::rename_target(old, &name) {
+                        Err(e) => return show_error(&parent, "Could not rename the robot", &e),
+                        Ok(target)
+                            if target.exists() && !name.eq_ignore_ascii_case(&entry.robot.name) =>
+                        {
+                            return confirm(
+                                &parent,
+                                &format!("Do you want to replace {name}?"),
+                                "Replace",
+                                rename,
+                            );
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                rename();
+            });
+        });
+    }
+    {
+        let (shared, window) = (shared.clone(), window.downgrade());
+        f.delete.connect_activate(move |_, _| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let Some(name) = shared
+                .0
+                .borrow()
+                .roster
+                .selected_entry()
+                .map(|e| e.robot.name.clone())
+            else {
+                return;
+            };
+            let (shared, parent) = (shared.clone(), window.clone());
+            confirm(
+                &window,
+                &format!("Are you sure you want to delete '{name}'?"),
+                "Delete",
+                move || {
+                    let deleted = {
+                        let mut b = shared.0.borrow_mut();
+                        let i = b.roster.selected;
+                        let deleted = b.roster.delete_selected();
+                        if let (Ok(_), Some(i)) = (&deleted, i) {
+                            b.arena.robots.remove(i);
+                            b.rebuild_arena();
+                        }
+                        deleted
+                    };
+                    match deleted {
+                        Ok(_) => rebuild_roster(&shared),
+                        Err(e) => show_error(&parent, "Could not delete the robot", &e),
+                    }
+                },
+            );
+        });
+    }
 }

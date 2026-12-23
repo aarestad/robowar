@@ -59,7 +59,7 @@ fn run_gui() {
 
     app.connect_activate(|app| {
         let window = robowar::ui::main_window::create_main_window(app);
-        window.show();
+        window.present();
     });
 
     app.run();
