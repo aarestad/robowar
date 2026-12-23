@@ -1,32 +1,26 @@
 # robowar-rs: Remaining Work
 
-This list checks `robowar-rs` against [`../FEATURES.md`](../FEATURES.md), as of 2026-12-22. Section numbers (§) refer to that checklist. File references are relative to `robowar-rs/`.
-
-> I did not build or run the tests for this review (no Rust toolchain was available). Everything here comes from reading the source and checking it against `original source/` and the sample robots in `resources/robots/`.
+This list checks `robowar-rs` against [`../FEATURES.md`](../FEATURES.md), last updated 2026-12-22. Section numbers (§) refer to that checklist. File references are relative to `robowar-rs/`.
 
 ## Current state
 
-The crate is mostly a **GTK4 UI shell**. It doesn't yet have a working game engine or compiler.
+The game engine, RoboTalk VM and compiler are done and tested (about 230 unit tests). The main window runs and draws battles. The rest of the UI (stations, debugger, tournaments) is still missing or mock.
 
 | Area | State |
 |---|---|
 | App shell (GTK4 app, main window, toolbar) | Exists |
 | Tutorial and About windows | Exist and are reachable |
-| `.cfg` → JSON preference converter (`config/mod.rs`, `convert-cfg` CLI) | Exists; byte offsets not verified against `MainWindow.frm` |
-| `.rwr` robot loading (`arena/robot.rs`) | Hardware bytes 0–17 are read correctly; the rest is **broken** (see P0) |
-| RoboTalk VM (`arena/vm.rs`) | Has about a dozen correct primitives; **most opcodes map to the wrong instructions** (see P0) |
-| Battle engine (`arena/engine.rs`) | RoboWar 5's chronon loop, sensors, weapons, SIGNAL and scoring; not yet wired to the UI's preferences |
-| Arena rendering | `renderer.rs` holds only constants; the main window shows a "Render support coming soon" label |
-| Drafting Board | Text box only; there is no compiler (numeric tokens are kept and everything else is dropped) |
-| Hardware Store | Spin buttons with an invented point formula; results are thrown away |
-| Debugger, Tournament, Test Tourney, History, Icon, Results, file dialogs | Mock windows that **nothing opens**; none have working logic |
-| Tests | 3 trivial unit tests (default robot, default prefs, one `+`) |
-
-What already matches the VB reference (only worth keeping as building blocks):
-
-- VM: `+ - * /`, `= ! > <`, `SWAP`, `DUP`, `ABS`, `CHS`, `NOP`, and the 100-entry stack cap
-- Opcode numbers for `ICON0–9`, `SND0–9`, `SYNC`, `DEBUG`, `PRINT`, `BEEP`, the `IF*` family, `JUMP`/`CALL`, `STORE`/`RECALL`, `VSTORE`/`VRECALL`, the trig ops, `DIST` and `END` (their *behaviour* is mostly wrong; see below)
-- `RobotHardware` field layout (matches the VB `Type Robot`; the five icon-flag bytes after `Reserved` are never read)
+| `.cfg` → JSON preference converter (`config/mod.rs`, `convert-cfg` CLI) | Exists; byte offsets not verified against `MainWindow.frm` (P8) |
+| `.rwr` robot loading and saving (`arena/robot.rs`) | Done; all 13 samples load and round-trip byte for byte |
+| RoboTalk VM (`arena/vm.rs`, `registers.rs`, `interrupts.rs`) | Done (P0, P1) |
+| Battle engine (`arena/engine.rs`, `sensors.rs`, `shots.rs`, `scoring.rs`, `rng.rs`) | Done (P2), with preferences applied |
+| RoboTalk compiler and decompiler (`arena/compiler.rs`) | Done (P3); sample robots compile to the code VB stored |
+| Arena UI (`ui/arena_view.rs`, main window) | Battles run and are drawn; roster, icons, sound and debug items remain (P4) |
+| Drafting Board | Compiles, selects the bad token, counts instructions; but the main window opens it on `Robot::default()` and the compiled code is thrown away (P5) |
+| Hardware Store | Spin buttons with an invented point formula; results are thrown away (P5) |
+| Debugger, Tournament, Test Tourney, History, Icon, Results, file dialogs | Mock windows that **nothing opens**; none have working logic (P6, P7) |
+| Recording Studio | Doesn't exist (P5) |
+| Engine golden tests | Not written yet (Testing) |
 
 ---
 
@@ -159,8 +153,9 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [ ] Edit the **selected** robot and save the result back (the window currently edits a throwaway `Robot::default()`)
 
 ### Drafting Board (§10)
-- [ ] Open the selected robot's source; compile into the robot (P3)
-- [ ] Error highlighting; instruction count and code length display
+- [x] Compile the buffer into the robot (P3), with the code length shown and the bad token selected on an error
+- [x] Count Instructions for the selection
+- [ ] Open the **selected** robot (the main window passes `Robot::default()`) and keep the compiled code and source in the roster; save to `.rwr`
 - [ ] Undo, Cut, Copy, Paste, Select All, Find, Find Next, Find Instruction (Replace would improve on VB)
 - [ ] Syntax colouring, font settings, auto-compile, print with line numbers
 - [ ] Macros menu (load from `resources/macros/`) and Beginners menu
@@ -203,12 +198,12 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [ ] Remove dead UI scaffolding (`file_dialog.rs` mock windows; use `gtk::FileDialog`)
 - [ ] Passwords: VB never implemented them; decide whether to drop them
 
-## Testing (do alongside P0–P2)
+## Testing
 
 Use the RoboWar 5 Theory page (<https://robowar.sourceforge.net/RoboWar5/Theory/theory.html>) as the source for test robots, and for improving them later.
 
 
-- [ ] VM unit tests for every operator, using the examples in Appendix E (for example `1 2 3 4 5 2 ROLL` → `1 2 5 3 4`, `-5 0 ARCTAN` → 270, `30 100 SIN` → 50, `-69 360 MOD` → −69)
-- [ ] Loader test: load every file in `resources/robots/`, check that each instruction stream ends in `END`, and check that every opcode decodes
-- [ ] Compiler round-trip: compile each sample robot's embedded source and compare the result with its stored machine code
+- [x] VM unit tests for every operator, using the examples in Appendix E (for example `1 2 3 4 5 2 ROLL` → `1 2 5 3 4`, `-5 0 ARCTAN` → 270, `30 100 SIN` → 50, `-69 360 MOD` → −69)
+- [x] Loader test: load every file in `resources/robots/`, check that each instruction stream ends in `END`, and check that every opcode decodes
+- [x] Compiler round-trip: compile each sample robot's embedded source and compare the result with its stored machine code
 - [ ] Engine golden tests: with a fixed seed, run the tutorial robots (Appendix H) and the sample robots, and assert on the outcomes
