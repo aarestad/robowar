@@ -4,6 +4,7 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use gtk4 as gtk;
 
+use crate::arena::compiler::{self, listing};
 use crate::arena::robot::Robot;
 
 pub fn create_drafting_board(_app: &gtk::Application, robot: Robot) -> gtk::Window {
@@ -28,6 +29,8 @@ pub fn create_drafting_board(_app: &gtk::Application, robot: Robot) -> gtk::Wind
     toolbar.append(&compile_btn);
     toolbar.append(&compile_close_btn);
     toolbar.append(&cancel_btn);
+    let count_btn = gtk::Button::with_label("Count Instructions");
+    toolbar.append(&count_btn);
 
     let status_label = gtk::Label::new(Some("Ready to edit"));
     toolbar.append(&status_label);
@@ -44,7 +47,16 @@ pub fn create_drafting_board(_app: &gtk::Application, robot: Robot) -> gtk::Wind
     code_view.set_vexpand(true);
 
     let buffer = code_view.buffer();
-    let code_text = decode_robot_code(&robot_rc.borrow().code);
+    // Show the robot's RoboTalk source; a robot saved without source shows
+    // its decompiled code instead.
+    let code_text = {
+        let r = robot_rc.borrow();
+        if r.source.trim().is_empty() {
+            listing(&r.code)
+        } else {
+            r.source.replace("\r\n", "\n").replace('\r', "\n")
+        }
+    };
     buffer.set_text(&code_text);
 
     code_scroll.set_child(Some(&code_view));
@@ -147,26 +159,38 @@ pub fn create_drafting_board(_app: &gtk::Application, robot: Robot) -> gtk::Wind
     window.set_child(Some(&main_box));
 
     let robot_clone = robot_rc.clone();
+    let compile_status = status_label.clone();
     let buffer_clone = buffer.clone();
     compile_btn.connect_clicked(move |_| {
-        let start = buffer_clone.start_iter();
-        let end = buffer_clone.end_iter();
-        let text = buffer_clone.text(&start, &end, true).to_string();
-        let encoded = encode_robot_code(&text);
-        robot_clone.borrow_mut().code = encoded;
-        status_label.set_text("Compiled successfully!");
+        let message = match compile_into(&buffer_clone, &mut robot_clone.borrow_mut()) {
+            Ok(m) | Err(m) => m,
+        };
+        compile_status.set_text(&message);
     });
 
     let robot_clone2 = robot_rc.clone();
     let buffer_clone2 = buffer.clone();
     let window_clone = window.clone();
     compile_close_btn.connect_clicked(move |_| {
-        let start = buffer_clone2.start_iter();
-        let end = buffer_clone2.end_iter();
-        let text = buffer_clone2.text(&start, &end, true).to_string();
-        let encoded = encode_robot_code(&text);
-        robot_clone2.borrow_mut().code = encoded;
-        window_clone.close();
+        // Stay open on a compile error, with the bad token selected.
+        if compile_into(&buffer_clone2, &mut robot_clone2.borrow_mut()).is_ok() {
+            window_clone.close();
+        }
+    });
+
+    // Count Instructions: how many instructions the selection compiles to,
+    // leaving out labels and the zero-time ICONx, SNDx, BEEP and DEBUG.
+    let buffer_count = buffer.clone();
+    let count_status = status_label.clone();
+    count_btn.connect_clicked(move |_| {
+        let selected = buffer_count
+            .selection_bounds()
+            .map(|(a, b)| buffer_count.text(&a, &b, true).to_string())
+            .unwrap_or_default();
+        let n = compiler::count_instructions(&selected);
+        count_status.set_text(&format!(
+            "{n} instructions highlighted (not counting SNDx, ICONx, BEEP and DEBUG)"
+        ));
     });
 
     let window_clone2 = window.clone();
@@ -177,37 +201,41 @@ pub fn create_drafting_board(_app: &gtk::Application, robot: Robot) -> gtk::Wind
     window
 }
 
-fn decode_robot_code(code: &[i16]) -> String {
-    code.iter()
-        .map(|&v| {
-            if v >= 0 && v < 256 {
-                let c = v as u8 as char;
-                if c.is_ascii_graphic() || c == ' ' || c == '\n' || c == '\t' {
-                    return c.to_string();
-                }
+/// Compiles the editor's text into `robot`, the way the Compile button
+/// does (syntax check included). On an error the offending text is
+/// selected and the robot keeps its old code. Either way, the result is a
+/// status message.
+fn compile_into(buffer: &gtk::TextBuffer, robot: &mut Robot) -> Result<String, String> {
+    let text = buffer
+        .text(&buffer.start_iter(), &buffer.end_iter(), true)
+        .to_string();
+    if robot.recompile_lock {
+        return Err("This robot is recompile locked".into());
+    }
+    match compiler::compile(&text) {
+        Ok(compiled) => {
+            robot.code = compiled.code;
+            robot.source = text;
+            let mut message = format!(
+                "No errors. {} bytes, {} instructions",
+                robot.source.len() + 1,
+                robot.code.len()
+            );
+            if compiled.truncated {
+                message.push_str(&format!(
+                    " (cut to {} instructions)",
+                    compiler::INSTRUCTION_LIMIT
+                ));
             }
-            format!("{}\n", v)
-        })
-        .collect()
-}
-
-fn encode_robot_code(text: &str) -> Vec<i16> {
-    let mut code = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+            Ok(message)
         }
-
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        for part in parts {
-            if let Ok(num) = part.parse::<i16>() {
-                code.push(num);
-            }
+        Err(e) => {
+            let at = |byte: usize| {
+                let chars = text[..byte.min(text.len())].chars().count() as i32;
+                buffer.iter_at_offset(chars)
+            };
+            buffer.select_range(&at(e.span.start), &at(e.span.end));
+            Err(format!("Bug Alert! {e}"))
         }
     }
-    if code.is_empty() {
-        code.push(20110);
-    }
-    code
 }

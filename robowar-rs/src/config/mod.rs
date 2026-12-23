@@ -142,6 +142,7 @@ pub fn convert_cfg_to_json(cfg_path: &Path, json_path: &Path) -> Result<Preferen
 /// Loads `preferences.json` from `config_dir`, or failing that the bundled
 /// `MainPrefs.json` (converted from RoboWar 5's `MainPrefs.cfg`), or the
 /// defaults.
+#[allow(dead_code)] // The binary compiles this module too, without the UI.
 pub fn load_preferences(config_dir: &Path) -> Preferences {
     ["preferences.json", "MainPrefs.json"]
         .iter()

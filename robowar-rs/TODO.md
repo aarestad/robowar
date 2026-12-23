@@ -122,14 +122,14 @@ What already matches the VB reference (only worth keeping as building blocks):
 
 ## P3: RoboTalk compiler (§2, §10)
 
-- [ ] Tokenizer and assembler: text → `Vec<i16>` opcodes, ending with `END`
-- [ ] Labels: two passes for `name:` definitions and references
-- [ ] Unquoted variable → `VAR'` + `RECALL`
-- [ ] Negative literals; case-insensitive keywords
-- [ ] Aliases: COSINE, SINE, TANGENT, STO, EOR, DEBUGGER, BOTTOM, RETURN (and optionally DUPLICATE, which VB lacks)
-- [ ] Compile errors with the token position, so the editor can highlight it
-- [ ] Count the instructions in a selection
-- [ ] Decompiler for the debugger view (`S()` equivalent), replacing the bogus ASCII `decode_robot_code`
+- [x] Tokenizer and assembler (`arena/compiler.rs`, VB's `Compile` pipeline): text → `Vec<i16>` ending with `END`, cut to 5000 instructions with a warning. Every sample and tutorial robot whose source compiles gives exactly the code VB stored (22 robots; a test covers the bundled ones)
+- [x] Labels: any token containing `:` defines one (up to 400) at the next instruction, counted after recalls are expanded; references are replaced label by label, so, as in VB, a label can shadow an instruction name
+- [x] Unquoted variable or readable register → `VAR'` + `RECALL`
+- [x] Negative literals; case-insensitive keywords; numbers as VB's `IsNumeric`/`CInt` read them (fractions round half to even, exponents, `&H`/`&O`); `{}` comments with VB's nesting rule, then `#` comments
+- [x] Aliases: COSINE, SINE, TANGENT, STO, EOR, DEBUGGER, BOTTOM', RETURN, HELL' (VB has no DUPLICATE, so neither do we)
+- [x] Compile errors with the token's byte span (unknown token, duplicate label, unbalanced braces, too many labels, number overflow), and the syntax check; `compile_unchecked` is VB's auto-compile, which stores unknown tokens as −32768. The Drafting Board selects the bad token
+- [x] Count the instructions in a selection (`count_instructions`, VB's rules: recalls count 2; labels and ICONx/SNDx/BEEP/DEBUG don't count); Count Instructions button on the Drafting Board
+- [x] Decompiler (`decompile_op`, VB's `S()`: numbers −19999..19999, opcode names, else `????`; `listing` numbers the lines). The bogus ASCII `decode_robot_code` and number-only `encode_robot_code` are gone: the Drafting Board shows the robot's source and compiles it
 
 ## P4: Arena UI (§8)
 
