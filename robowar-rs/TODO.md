@@ -75,13 +75,13 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [x] Movement: `SPEEDX`/`SPEEDY` (±20, 2 energy per unit of change), `MOVEX`/`MOVEY` (2 energy per pixel, clamped to the arena; no move after firing unless Move and Shoot is allowed), `X`, `Y`
 - [x] Turret: `AIM`, `LOOK`, `SCAN` (wrapped into 0–359 with VB's quirk that −360 gives 360). The RANGE/RADAR interrupts they trigger mid-chronon are under Interrupts
 - [x] Sensors: `WALL`, `COLLISION`, `FRIEND`
-- [ ] Sensors: `RANGE`, `RADAR` (40° cone), `DOPPLER`, `NEAREST`
+- [x] Sensors (`arena/sensors.rs`, VB's arithmetic): `RANGE` (within √91 px of AIM+LOOK; dead robots and teammates read 0), `RADAR` (shots within 20° of AIM+SCAN, lasers excluded), `DOPPLER` (0 for stunned, colliding or drained targets), `NEAREST` (bearing minus AIM; processor above 10 is `BuggyNearest`)
 - [x] Status kept by the robot: `ENERGY`, `DAMAGE`, `SHIELD` (1 energy per point, refunded when lowered up to max energy, cap 150, negative ignored), `CHRONON`, `ID`, `KILLS`
 - [x] Status that needs the arena: `RANDOM` (`Round(360 * Rnd)`, so 0–360), `ROBOTS`, `TEAMMATES`
 - [ ] Weapons written through registers: `FIRE`, `BULLET`, `MISSILE`, `NUKE`, `HELLBORE`, `STUNNER`, `MINE`, `LASER`, `DRONE`, `MEGANUKE` (see P2). Firing must set `Registers::fired`
 - [x] Team: `CHANNEL` (1–10, otherwise `BuggyChannel`)
 - [ ] Team: `SIGNAL` (per team, per channel; storing queues teammates' SIGNAL interrupts)
-- [ ] `PROBE` plus its probe selector (DAMAGE, ENERGY, SHIELD, ID, TEAMMATES, AIM, LOOK, SCAN)
+- [x] `PROBE` plus its probe selector (DAMAGE, ENERGY, SHIELD, ID, TEAMMATES, AIM, LOOK, SCAN); no probe hardware is `BuggyProbes`
 - [x] `HISTORY` read/write through `history_param` (31–50 user-writable, out-of-range index crashes like VB)
 - [x] `HISTORY`: the selector set by SETPARAM
 - [ ] `HISTORY`: reading the backup record during Repeat Battle
@@ -96,7 +96,8 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [x] Edge triggers: TOP/BOTTOM/LEFT/RIGHT on crossing the line during the last move; SHIELD on dropping below the threshold (not if already below when installed); WALL and COLLISION on entry; DAMAGE on each new hit below the threshold. CHRONON fires every chronon once its parameter is reached, while interrupts are on
 - [x] A handler of −1 disables the interrupt and pulls it from the queue — only if it is next to run, as in VB
 - [x] Engine side: `in_wall` and `in_collision`; ROBOTS and TEAMMATES queued when robots die; stunned robots and robots with energy below 1 skip interrupts and instructions
-- [ ] Engine side: `radar_distance` and `range_distance` (with the sensors), and SIGNAL queued when a teammate stores SIGNAL on the watched channel
+- [x] Engine side: `radar_distance` and `range_distance` (VB's interrupt variant of RANGE, which also sees distance 0)
+- [ ] Engine side: SIGNAL queued when a teammate stores SIGNAL on the watched channel
 
 ## P2: Battle engine (§1, §5)
 

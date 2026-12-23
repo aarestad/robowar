@@ -461,8 +461,8 @@ const END: i16 = 20110;
 
 /// π / 180 and 180 / π, with the precision RoboWar 5 uses. The extra digits
 /// matter: `30 100 SIN` gives 50 with these and 49 with the exact value.
-const PIO: f64 = 0.01745329252;
-const TPI: f64 = 57.2957795131;
+pub(crate) const PIO: f64 = 0.01745329252;
+pub(crate) const TPI: f64 = 57.2957795131;
 
 /// Why a robot crashed. Each kind matches one of RoboWar 5's `Buggy*` codes
 /// and its message in `ShowErrorMessage` (`MainWindow.frm`).
@@ -499,6 +499,10 @@ pub enum VmErrorKind {
     /// `SETPARAM` on a register that takes no parameter
     /// (`BuggySetparam`). Holds the operand.
     IllegalSetparam(i32),
+    /// NEAREST used with a processor faster than 10 (`BuggyNearest`).
+    NearestTooFast,
+    /// PROBE used without probe hardware (`BuggyProbes`).
+    ProbesNotEnabled,
     /// CHANNEL set outside 1–10 (`BuggyChannel`).
     InvalidChannel,
     /// An instruction or register this implementation does not support yet.
@@ -544,6 +548,10 @@ impl std::fmt::Display for VmError {
                 write!(f, "Illegal 'SETPARAM' parameter {}", operand_name(operand))
             }
             VmErrorKind::VariableNotProvided => write!(f, "Variable not provided RECALL"),
+            VmErrorKind::NearestTooFast => {
+                write!(f, "Processor speed to high to use NEAREST")
+            }
+            VmErrorKind::ProbesNotEnabled => write!(f, "Probes not enabled."),
             VmErrorKind::InvalidChannel => {
                 write!(f, "Invalid channel (Channels ranges from 1 to 10)")
             }

@@ -19,6 +19,7 @@ use super::interrupts::Interrupts;
 use super::registers::{ARENA_MAX, Registers, RobotIo};
 use super::rng::Rng;
 use super::robot::{Robot, RobotHardware};
+use super::sensors::{self, Body};
 use super::vm::{Register, Vm, VmError, VmErrorKind};
 
 /// Robots within this squared distance of each other are colliding.
@@ -194,32 +195,158 @@ impl RobotState {
     }
 }
 
-/// What a robot can see of the rest of the arena while it runs, taken just
-/// before its turn.
-#[derive(Debug, Clone, Copy)]
-struct View {
-    robots: i32,
-    teammates: i32,
-    collision: bool,
-    friend: bool,
-    wall: bool,
+/// A shot in flight, as the sensors see it. (The weapons work fills in the
+/// rest.)
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shot {
+    pub x: f64,
+    pub y: f64,
+    /// Whether RADAR sees it (VB's radar skips lasers).
+    pub on_radar: bool,
 }
 
-/// The `RobotIo` a robot runs against: its own registers, plus the arena.
+/// The `RobotIo` a robot runs against: its own registers, plus the rest of
+/// the arena. While a robot runs, its registers are moved out of
+/// `robots[me]` into `regs`.
 struct ArenaIo<'a> {
+    me: usize,
     regs: &'a mut Registers,
+    robots: &'a [RobotState],
+    shots: &'a [Shot],
     rng: &'a mut Rng,
-    view: View,
+    /// What ROBOTS' reads.
+    robots_left: i32,
+}
+
+impl ArenaIo<'_> {
+    fn me(&self) -> &RobotState {
+        &self.robots[self.me]
+    }
+
+    fn registers_of(&self, i: usize) -> &Registers {
+        if i == self.me {
+            self.regs
+        } else {
+            &self.robots[i].registers
+        }
+    }
+
+    fn bodies(&self) -> Vec<Body> {
+        (0..self.robots.len())
+            .map(|i| {
+                let r = self.registers_of(i);
+                Body { x: r.x, y: r.y }
+            })
+            .collect()
+    }
+
+    fn body(&self, i: usize) -> Body {
+        let r = self.registers_of(i);
+        Body { x: r.x, y: r.y }
+    }
+
+    fn is_teammate(&self, i: usize) -> bool {
+        let team = self.me().team;
+        team != 0 && self.robots[i].team == team
+    }
+
+    /// VB's `Range()`: the robot along AIM + LOOK and its distance. A
+    /// teammate there blocks the view.
+    fn ranged(&self, interrupt: bool) -> Option<(usize, i32)> {
+        let angle = self.regs.aim + self.regs.look;
+        let (i, d) = sensors::range(&self.bodies(), self.me, angle, interrupt)?;
+        (!self.is_teammate(i)).then_some((i, d))
+    }
+
+    fn teammates_of(&self, i: usize) -> i32 {
+        let team = self.robots[i].team;
+        self.robots
+            .iter()
+            .enumerate()
+            .filter(|&(j, r)| j != i && r.alive && r.team == team)
+            .count() as i32
+    }
+
+    fn radar(&self) -> i32 {
+        let shots = self.shots.iter().filter(|s| s.on_radar).map(|s| (s.x, s.y));
+        sensors::radar(
+            self.regs.x,
+            self.regs.y,
+            self.regs.aim + self.regs.scan,
+            shots,
+        )
+    }
+
+    fn doppler(&self) -> i32 {
+        let Some((i, _)) = self.ranged(false) else {
+            return 0;
+        };
+        let t = &self.robots[i];
+        if t.registers.energy <= 0 || t.stunned != 0 || t.collision.is_some() {
+            return 0;
+        }
+        sensors::doppler(
+            self.body(self.me),
+            self.body(i),
+            t.registers.speed_x,
+            t.registers.speed_y,
+        )
+    }
+
+    fn nearest(&self) -> Result<i32, VmErrorKind> {
+        if self.me().processor_speed > 10 {
+            return Err(VmErrorKind::NearestTooFast);
+        }
+        Ok(match sensors::nearest(&self.bodies(), self.me) {
+            Some(i) if self.robots[i].alive => {
+                sensors::bearing(self.body(self.me), self.body(i), self.regs.aim)
+            }
+            _ => -1,
+        })
+    }
+
+    fn probe(&self) -> Result<i32, VmErrorKind> {
+        if self.me().hardware.probes == 0 {
+            return Err(VmErrorKind::ProbesNotEnabled);
+        }
+        let Some((i, _)) = self.ranged(false) else {
+            return Ok(0);
+        };
+        let t = &self.robots[i];
+        if !t.alive {
+            return Ok(0);
+        }
+        let r = &t.registers;
+        Ok(match self.regs.probe {
+            Register::Energy => r.energy,
+            Register::Shield => r.shield,
+            Register::Scan => r.scan,
+            Register::Id => i as i32,
+            Register::Aim => r.aim,
+            Register::Look => r.look,
+            Register::Teammates => self.teammates_of(i),
+            _ => r.damage,
+        })
+    }
 }
 
 impl RobotIo for ArenaIo<'_> {
     fn recall(&mut self, reg: Register) -> Result<i32, VmErrorKind> {
+        let me = self.me();
         Ok(match reg {
-            Register::Collision => i32::from(self.view.collision),
-            Register::Wall => i32::from(self.view.wall),
-            Register::Friend => i32::from(self.view.friend),
-            Register::Robots => self.view.robots,
-            Register::Teammates => self.view.teammates,
+            Register::Range => match self.ranged(false) {
+                Some((i, d)) if self.robots[i].alive => d,
+                _ => 0,
+            },
+            Register::Radar => self.radar(),
+            Register::Doppler => self.doppler(),
+            Register::Nearest => self.nearest()?,
+            Register::Probe => self.probe()?,
+            Register::Collision => i32::from(me.collision.is_some()),
+            Register::Wall => i32::from(me.wall),
+            Register::Friend => i32::from(me.collision.is_some_and(|c| self.is_teammate(c))),
+            Register::Robots => self.robots_left,
+            Register::Teammates => self.teammates_of(self.me),
             Register::Random => self.rng.round_scaled(360),
             _ => return self.regs.recall(reg),
         })
@@ -234,16 +361,27 @@ impl RobotIo for ArenaIo<'_> {
     }
 
     fn in_wall(&mut self) -> bool {
-        self.view.wall
+        self.me().wall
     }
 
     fn in_collision(&mut self) -> bool {
-        self.view.collision
+        self.me().collision.is_some()
+    }
+
+    fn radar_distance(&mut self) -> Option<i32> {
+        Some(self.radar()).filter(|&d| d != 0)
+    }
+
+    fn range_distance(&mut self) -> Option<i32> {
+        let (i, d) = self.ranged(true)?;
+        self.robots[i].alive.then_some(d)
     }
 }
 
 pub struct Arena {
     pub robots: Vec<RobotState>,
+    /// Shots in flight.
+    pub shots: Vec<Shot>,
     /// The current chronon, counting from 0.
     pub chronon: i32,
     pub running: bool,
@@ -277,6 +415,7 @@ impl Arena {
     pub fn new() -> Self {
         Self {
             robots: Vec::new(),
+            shots: Vec::new(),
             chronon: 0,
             running: false,
             winner: None,
@@ -328,6 +467,7 @@ impl Arena {
             robot.registers.move_and_shoot_allowed = self.move_and_shoot;
         }
         self.chronon = 0;
+        self.shots.clear();
         self.running = true;
         self.winner = None;
         self.end_at = None;
@@ -503,16 +643,30 @@ impl Arena {
             if !self.robots[i].alive || !self.robots[i].can_act() {
                 continue;
             }
-            let view = self.view(i);
             let chronon = self.chronon;
-            let robot = &mut self.robots[i];
-            robot.registers.start_chronon(chronon);
-            let mut io = ArenaIo {
-                regs: &mut robot.registers,
-                rng: &mut self.rng,
-                view,
+            let robots_left = if self.how_many_left == LAST_ONE_STANDING || n < 2 {
+                1
+            } else {
+                self.how_many_left
             };
-            robot.vm.run_chronon(robot.processor_speed, &mut io);
+            // Move the robot's VM and registers out, so the sensors can read
+            // every robot while it runs.
+            let mut vm = std::mem::take(&mut self.robots[i].vm);
+            let mut regs = std::mem::take(&mut self.robots[i].registers);
+            regs.start_chronon(chronon);
+            let speed = self.robots[i].processor_speed;
+            let mut io = ArenaIo {
+                me: i,
+                regs: &mut regs,
+                robots: &self.robots,
+                shots: &self.shots,
+                rng: &mut self.rng,
+                robots_left,
+            };
+            vm.run_chronon(speed, &mut io);
+            let robot = &mut self.robots[i];
+            robot.vm = vm;
+            robot.registers = regs;
             if let Some(error) = robot.vm.error {
                 let report = BugReport {
                     robot: i,
@@ -522,31 +676,6 @@ impl Arena {
                 log::warn!("Robot crashed: {report}");
                 robot.die(chronon, DeathCause::Buggy(report));
             }
-        }
-    }
-
-    fn view(&self, i: usize) -> View {
-        let me = &self.robots[i];
-        let robots = if self.how_many_left == LAST_ONE_STANDING || self.robots.len() < 2 {
-            1
-        } else {
-            self.how_many_left
-        };
-        let teammates = self
-            .robots
-            .iter()
-            .enumerate()
-            .filter(|&(j, r)| j != i && r.alive && r.team == me.team)
-            .count() as i32;
-        let friend = me
-            .collision
-            .is_some_and(|c| me.team != 0 && self.robots[c].team == me.team);
-        View {
-            robots,
-            teammates,
-            collision: me.collision.is_some(),
-            friend,
-            wall: me.wall,
         }
     }
 
@@ -1137,6 +1266,171 @@ mod tests {
         arena.step();
         assert!(arena.robots[0].vm.stack.is_empty());
         put(&mut arena, 0, 5, 150);
+        arena.step();
+        assert_eq!(arena.robots[0].vm.stack.last(), Some(&99));
+    }
+
+    // ---- Sensors ----
+
+    /// Robot 0 runs `code` (then SYNCs forever); the others idle. Placed at
+    /// the given positions after start.
+    fn sensing(code: &[i16], others: &[(i32, i32)], me: (i32, i32)) -> Arena {
+        let mut prog = code.to_vec();
+        let loop_at = prog.len() as i16;
+        prog.extend([SYNC, loop_at, JUMP]);
+        let mut robots = vec![robot(&prog, 10)];
+        robots.extend(others.iter().map(|_| robot(&IDLE, 5)));
+        let mut arena = arena(&robots);
+        put(&mut arena, 0, me.0, me.1);
+        for (i, &(x, y)) in others.iter().enumerate() {
+            put(&mut arena, i + 1, x, y);
+        }
+        arena
+    }
+
+    fn read(r: Register) -> [i16; 2] {
+        [reg(r), RECALL]
+    }
+
+    #[test]
+    fn range_reads_the_robot_along_aim_plus_look() {
+        // AIM starts at 90 (right). Then LOOK 270 points up.
+        let mut code = read(Register::Range).to_vec();
+        code.extend([270, reg(Register::Look), STORE]);
+        code.extend(read(Register::Range));
+        code.extend([
+            0,
+            reg(Register::Look),
+            STORE,
+            180,
+            reg(Register::Aim),
+            STORE,
+        ]);
+        code.extend(read(Register::Range));
+        let mut arena = sensing(&code, &[(250, 150), (150, 40), (150, 270)], (150, 150));
+        arena.robots[0].processor_speed = 50;
+        arena.step();
+        assert_eq!(arena.robots[0].vm.stack, vec![100, 110, 120]);
+    }
+
+    #[test]
+    fn range_ignores_teammates_and_dead_robots() {
+        let code = read(Register::Range);
+        let mut arena = sensing(&code, &[(250, 150)], (150, 150));
+        arena.robots[0].team = 1;
+        arena.robots[1].team = 1;
+        arena.step();
+        assert_eq!(arena.robots[0].vm.stack, vec![0]);
+
+        let mut arena = sensing(&code, &[(250, 150)], (150, 150));
+        arena.robots[1].alive = false;
+        arena.step();
+        assert_eq!(arena.robots[0].vm.stack, vec![0]);
+    }
+
+    #[test]
+    fn doppler_reads_the_ranged_robots_sideways_speed() {
+        let code = read(Register::Doppler);
+        let mut arena = sensing(&code, &[(250, 150)], (150, 150));
+        // The target moves down at 4 before robot 0 runs: across our line.
+        arena.robots[1].registers.speed_y = 4;
+        arena.step();
+        assert_eq!(arena.robots[0].vm.stack, vec![4]);
+
+        // Stunned targets show no doppler.
+        let mut arena = sensing(&code, &[(250, 150)], (150, 150));
+        arena.robots[1].registers.speed_y = 4;
+        arena.robots[1].stunned = 3;
+        arena.step();
+        assert_eq!(arena.robots[0].vm.stack, vec![0]);
+    }
+
+    #[test]
+    fn radar_sees_shots_in_the_scan_cone() {
+        let code = read(Register::Radar);
+        let mut arena = sensing(&code, &[(50, 50)], (150, 150));
+        arena.shots.push(Shot {
+            x: 230.0,
+            y: 150.0,
+            on_radar: true,
+        });
+        arena.shots.push(Shot {
+            x: 200.0,
+            y: 150.0,
+            on_radar: false,
+        });
+        arena.step();
+        assert_eq!(arena.robots[0].vm.stack, vec![80]);
+    }
+
+    #[test]
+    fn nearest_gives_the_bearing_relative_to_aim() {
+        let code = read(Register::Nearest);
+        // Nearest robot is straight up; AIM is 90, so the bearing is 270.
+        let mut arena = sensing(&code, &[(150, 100), (280, 280)], (150, 150));
+        arena.step();
+        assert_eq!(arena.robots[0].vm.stack, vec![270]);
+        // Nearest is dead: -1.
+        let mut arena = sensing(&code, &[(150, 100), (280, 280)], (150, 150));
+        arena.robots[1].alive = false;
+        arena.robots[1].registers.x = 150;
+        arena.step();
+        assert_eq!(arena.robots[0].vm.stack, vec![-1]);
+    }
+
+    #[test]
+    fn nearest_needs_a_slow_processor() {
+        let mut r = robot(&[reg(Register::Nearest), RECALL], 15);
+        r.hardware.energy = 100;
+        let mut arena = arena(&[r, robot(&IDLE, 5)]);
+        arena.step();
+        let bug = arena.robots[0].bug().unwrap();
+        assert_eq!(
+            bug.error.to_string(),
+            "Processor speed to high to use NEAREST"
+        );
+    }
+
+    #[test]
+    fn probe_reads_the_chosen_register_of_the_ranged_robot() {
+        // ENERGY' PROBE' SETPARAM  PROBE' RECALL  ID' PROBE' SETPARAM  PROBE' RECALL
+        let mut code = vec![reg(Register::Energy), reg(Register::Probe), 20157];
+        code.extend(read(Register::Probe));
+        code.extend([reg(Register::Id), reg(Register::Probe), 20157]);
+        code.extend(read(Register::Probe));
+        code.extend(read(Register::Probe));
+        let mut arena = sensing(&code, &[(250, 150)], (150, 150));
+        arena.robots[0].hardware.probes = 1;
+        arena.robots[0].processor_speed = 50;
+        arena.robots[1].registers.energy = 77;
+        arena.step();
+        // ENERGY is 77 + 2 regenerated; the ranged robot's ID is 1.
+        assert_eq!(arena.robots[0].vm.stack, vec![79, 1, 1]);
+    }
+
+    #[test]
+    fn probe_needs_probe_hardware() {
+        let mut arena = sensing(&read(Register::Probe), &[(250, 150)], (150, 150));
+        arena.step();
+        assert_eq!(
+            arena.robots[0].bug().unwrap().error.to_string(),
+            "Probes not enabled."
+        );
+    }
+
+    #[test]
+    fn range_interrupt_fires_when_an_enemy_is_in_sight() {
+        // 0: 10 RANGE' SETINT  3: INTON  4: SYNC  5: 4 JUMP ... 10: 99 SYNC
+        let mut code = vec![10, reg(Register::Range), 20156, 20153, SYNC, 4, JUMP];
+        code.resize(10, 20111);
+        code.extend([99, SYNC, 11, JUMP]);
+        let mut arena = arena(&[robot(&code, 10), robot(&IDLE, 5)]);
+        put(&mut arena, 0, 150, 150);
+        put(&mut arena, 1, 150, 50);
+        arena.step();
+        assert!(arena.robots[0].vm.stack.is_empty());
+        // Now the enemy is to the right, along AIM (90).
+        put(&mut arena, 1, 250, 150);
         arena.step();
         assert_eq!(arena.robots[0].vm.stack.last(), Some(&99));
     }

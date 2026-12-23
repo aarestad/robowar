@@ -13,6 +13,8 @@ pub mod interrupts;
 
 pub mod rng;
 
+pub mod sensors;
+
 pub mod engine;
 
 pub mod renderer;
