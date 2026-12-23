@@ -1,3 +1,4 @@
+use super::interrupts::Interrupts;
 use super::registers::Registers;
 use super::robot::{Robot, RobotHardware};
 use super::vm::{Vm, VmError};
@@ -112,13 +113,15 @@ impl RobotState {
 }
 
 impl RobotState {
-    /// Puts the robot's registers back to their start-of-battle values.
+    /// Puts the robot's registers and interrupts back to their
+    /// start-of-battle values.
     fn reset_registers(&mut self, id: usize) {
         self.registers = Registers {
             x: self.x as i32,
             y: self.y as i32,
             ..Registers::for_robot(&self.hardware, id as i32)
         };
+        self.vm.interrupts = Interrupts::new(self.registers.damage);
     }
 }
 
@@ -490,5 +493,16 @@ mod tests {
         arena.start();
         assert_eq!(arena.robots[0].registers.aim, 0);
         assert_eq!(arena.robots[0].registers.x, 50);
+    }
+
+    #[test]
+    fn damage_interrupt_starts_at_the_damage_rating() {
+        use crate::arena::interrupts::Interrupt;
+        let mut r = robot(&[0, JUMP], 10);
+        r.hardware.damage = 60;
+        let mut arena = Arena::new();
+        arena.add_robot(&r, 0);
+        arena.start();
+        assert_eq!(arena.robots[0].vm.interrupts.param(Interrupt::Damage), 60);
     }
 }

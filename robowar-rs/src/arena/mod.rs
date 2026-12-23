@@ -9,6 +9,8 @@ pub mod vm;
 
 pub mod registers;
 
+pub mod interrupts;
+
 pub mod engine;
 
 pub mod renderer;

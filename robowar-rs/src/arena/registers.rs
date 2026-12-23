@@ -15,6 +15,32 @@ use super::vm::{Register, VmErrorKind};
 pub trait RobotIo {
     fn recall(&mut self, reg: Register) -> Result<i32, VmErrorKind>;
     fn store(&mut self, reg: Register, value: i32) -> Result<(), VmErrorKind>;
+
+    /// `SETPARAM` on HISTORY or PROBE: chooses which entry they read.
+    fn set_selector(&mut self, reg: Register, value: i32);
+
+    /// Whether the robot is touching a wall (for the WALL interrupt).
+    fn in_wall(&mut self) -> bool {
+        false
+    }
+
+    /// Whether the robot is touching another robot (for the COLLISION
+    /// interrupt).
+    fn in_collision(&mut self) -> bool {
+        false
+    }
+
+    /// Distance to the nearest shot within 20° of AIM + SCAN, for the RADAR
+    /// interrupt. None if there is none.
+    fn radar_distance(&mut self) -> Option<i32> {
+        None
+    }
+
+    /// Distance to the live enemy robot along AIM + LOOK, for the RANGE
+    /// interrupt. None if there is none (teammates don't count).
+    fn range_distance(&mut self) -> Option<i32> {
+        None
+    }
 }
 
 /// Highest index of the HISTORY record (1–50).
@@ -50,6 +76,9 @@ pub struct Registers {
     pub channel: i32,
     /// Which HISTORY entry HISTORY' reads and writes (set with SETPARAM).
     pub history_param: i32,
+    /// Which register PROBE' reads from the ranged robot (set with
+    /// SETPARAM): DAMAGE, ENERGY, SHIELD, ID, TEAMMATES, AIM, LOOK or SCAN.
+    pub probe: Register,
     /// HISTORY entries 1–50 (index 0 is unused). 1–30 are written by the
     /// game, 31–50 by the robot.
     pub history: [i32; HISTORY_SIZE + 1],
@@ -81,6 +110,7 @@ impl Default for Registers {
             kills: 0,
             channel: 1,
             history_param: 1,
+            probe: Register::Damage,
             history: [0; HISTORY_SIZE + 1],
             moved: false,
             fired: false,
@@ -219,6 +249,32 @@ impl RobotIo for Registers {
             other => return Err(VmErrorKind::NotImplemented(other.to_magic())),
         }
         Ok(())
+    }
+
+    fn set_selector(&mut self, reg: Register, value: i32) {
+        match reg {
+            Register::History => self.history_param = value,
+            // Anything but these registers is ignored, as in RoboWar 5.
+            Register::Probe => {
+                let choice = Register::from_operand(value).filter(|r| {
+                    matches!(
+                        r,
+                        Register::Damage
+                            | Register::Energy
+                            | Register::Shield
+                            | Register::Id
+                            | Register::Teammates
+                            | Register::Aim
+                            | Register::Look
+                            | Register::Scan
+                    )
+                });
+                if let Some(r) = choice {
+                    self.probe = r;
+                }
+            }
+            _ => {}
+        }
     }
 }
 

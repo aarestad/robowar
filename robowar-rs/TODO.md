@@ -65,7 +65,7 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [x] `SYNC` ends the robot's turn for this chronon
 - [x] `DEBUG`: breakpoint plus `SYNC`, only while the robot is being debugged
 - [x] Add `MAX`, `MIN`, `DROPALL`, `NOP`, `BEEP` (a real system beep, not sound 0), `FLUSHINT`, `INTON`, `INTOFF`, `RTI`
-- [ ] Add `SETINT` and `SETPARAM` (they need the interrupt table and robot state; see Interrupts below)
+- [x] Add `SETINT` and `SETPARAM` (see Interrupts below)
 - [x] A runtime error kills the robot as **buggy** and records an error message with the robot, chronon and instruction position (`ShowErrorMessage`, `MainWindow.frm:12906`). Reaching `END` is one of these errors ("End of code reached"), as in VB
 
 ### Registers (all of §4)
@@ -82,16 +82,19 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [ ] Team: `SIGNAL` (per team, per channel; storing queues teammates' SIGNAL interrupts)
 - [ ] `PROBE` plus its probe selector (DAMAGE, ENERGY, SHIELD, ID, TEAMMATES, AIM, LOOK, SCAN)
 - [x] `HISTORY` read/write through `history_param` (31–50 user-writable, out-of-range index crashes like VB)
-- [ ] `HISTORY`: the selector set by SETPARAM, and reading the backup record during Repeat Battle
+- [x] `HISTORY`: the selector set by SETPARAM
+- [ ] `HISTORY`: reading the backup record during Repeat Battle
 - [x] `TOP`/`BOT`/`LEFT`/`RIGHT` (interrupt-only: neither STORE nor RECALL accepts them)
 
 ### Interrupts (§6)
-- [ ] Interrupt handlers and parameters for COLLISION, WALL, DAMAGE (150), SHIELD (25), TOP (20), BOTTOM (280), LEFT (20), RIGHT (280), RADAR (600), RANGE (600), TEAMMATES (5), ROBOTS (6), SIGNAL (0), CHRONON (0)
-- [ ] Priority queue in that order. RANGE, RADAR and CHRONON are not queued and are skipped if a higher-priority interrupt fires
-- [ ] Entering a handler sets `INTOFF` and pushes the return address; `RTI` pops the next queued interrupt
-- [ ] RANGE and RADAR also fire mid-chronon when AIM, LOOK or SCAN changes
-- [ ] Edge-trigger semantics (wall crossings fire once; COLLISION fires on the 0→1 transition)
-- [ ] `SETINT`/`SETPARAM` on an invalid register raises an error; a handler of −1 disables the interrupt and pulls it from the queue
+- [x] Interrupt handlers and parameters (`arena/interrupts.rs`) for COLLISION, WALL, DAMAGE (starts at the damage rating), SHIELD (25), TOP (20), BOTTOM (280), LEFT (20), RIGHT (280), RADAR (600), RANGE (600), TEAMMATES (5), ROBOTS (6), SIGNAL (0), CHRONON (0)
+- [x] `SETINT` (handler −1..4999, otherwise `BuggyDestination`; non-interrupt register is `BuggySetint`) and `SETPARAM` (WALL/COLLISION and non-interrupt registers are `BuggySetparam`; DAMAGE is capped at current damage; HISTORY and PROBE choose their entry)
+- [x] Queue order as in VB: TOP, BOTTOM, LEFT, RIGHT, SHIELD, DAMAGE, WALL, COLLISION are pushed in that order onto a LIFO, so COLLISION runs first and TOP last (the tutorial lists TOP before BOTTOM). RANGE, RADAR and CHRONON are not queued; they are checked (RADAR, then RANGE, then CHRONON) only when nothing is queued
+- [x] Entering a handler disables interrupts and pushes the return address; `RTI` goes to the next queued interrupt if there is one
+- [x] RANGE and RADAR also fire mid-chronon after a STORE to AIM (both), SCAN (RADAR) or LOOK (RANGE)
+- [x] Edge triggers: TOP/BOTTOM/LEFT/RIGHT on crossing the line during the last move; SHIELD on dropping below the threshold (not if already below when installed); WALL and COLLISION on entry; DAMAGE on each new hit below the threshold. CHRONON fires every chronon once its parameter is reached, while interrupts are on
+- [x] A handler of −1 disables the interrupt and pulls it from the queue — only if it is next to run, as in VB
+- [ ] Engine side (P2): implement `RobotIo::in_wall`, `in_collision`, `radar_distance` and `range_distance`; queue ROBOTS and TEAMMATES when robots die and SIGNAL when a teammate stores SIGNAL on the watched channel (`Interrupts::queue`); skip interrupts and instructions for stunned robots and robots with energy below 1
 
 ## P2: Battle engine (§1, §5)
 

@@ -1,3 +1,4 @@
+use super::interrupts::{Interrupt, Interrupts, Sense};
 use super::registers::RobotIo;
 
 /// A RoboTalk register (operand). In compiled code a register appears as its
@@ -439,6 +440,11 @@ pub fn opcode_name(magic: i16) -> String {
     }
 }
 
+/// Name of a stack value used as an operand: an opcode name if it is one.
+fn operand_name(operand: i32) -> String {
+    i16::try_from(operand).map_or(operand.to_string(), opcode_name)
+}
+
 /// Smallest number literal RoboTalk allows.
 pub const MIN_NUMBER: i16 = -19999;
 /// Largest number literal RoboTalk allows. Opcodes start above this, at 20000.
@@ -487,6 +493,12 @@ pub enum VmErrorKind {
     /// `RECALL` of something that is not a readable register
     /// (`BuggyRecall`).
     VariableNotProvided,
+    /// `SETINT` on a register that has no interrupt (`BuggySetint`). Holds
+    /// the operand.
+    IllegalSetint(i32),
+    /// `SETPARAM` on a register that takes no parameter
+    /// (`BuggySetparam`). Holds the operand.
+    IllegalSetparam(i32),
     /// CHANNEL set outside 1–10 (`BuggyChannel`).
     InvalidChannel,
     /// An instruction or register this implementation does not support yet.
@@ -523,8 +535,13 @@ impl std::fmt::Display for VmError {
                 write!(f, "Bug in the game. Please report this bug. {name}")
             }
             VmErrorKind::IllegalStore(operand) => {
-                let operand = i16::try_from(operand).map_or(operand.to_string(), opcode_name);
-                write!(f, "Illegal 'STORE' parameter {operand}")
+                write!(f, "Illegal 'STORE' parameter {}", operand_name(operand))
+            }
+            VmErrorKind::IllegalSetint(operand) => {
+                write!(f, "Illegal 'SETINT' parameter {}", operand_name(operand))
+            }
+            VmErrorKind::IllegalSetparam(operand) => {
+                write!(f, "Illegal 'SETPARAM' parameter {}", operand_name(operand))
             }
             VmErrorKind::VariableNotProvided => write!(f, "Variable not provided RECALL"),
             VmErrorKind::InvalidChannel => {
@@ -564,11 +581,8 @@ pub struct Vm {
     pub variables: [i32; 26],
     /// The `VSTORE` / `VRECALL` vector, indices 0..=100.
     pub vector: [i32; VECTOR_MAX as usize + 1],
-    /// Whether interrupts are enabled (`INTON` / `INTOFF`). Off at the start
-    /// of a battle.
-    pub interrupts_enabled: bool,
-    /// Handler addresses of pending interrupts. The last entry runs next.
-    pub interrupt_queue: Vec<i32>,
+    /// Interrupt handlers, parameters and the pending queue.
+    pub interrupts: Interrupts,
     /// Whether this robot is being debugged, which makes `DEBUG` a
     /// breakpoint.
     pub debugging: bool,
@@ -676,8 +690,7 @@ impl Vm {
             stack: Vec::with_capacity(STACK_SIZE),
             variables: [0; 26],
             vector: [0; VECTOR_MAX as usize + 1],
-            interrupts_enabled: false,
-            interrupt_queue: Vec::new(),
+            interrupts: Interrupts::default(),
             debugging: false,
             ip: 0,
             error: None,
@@ -755,6 +768,89 @@ impl Vm {
         self.can_run()
     }
 
+    /// Starts the robot's chronon: queues the interrupts that happened and,
+    /// if interrupts are enabled, enters the handler of the one that runs
+    /// next (RoboWar 5's "INTERUPPSKODEN" block). `run_chronon` calls this;
+    /// the debugger calls it at chronon boundaries.
+    pub fn begin_chronon(&mut self, io: &mut dyn RobotIo) {
+        if !self.can_run() {
+            return;
+        }
+        if let Err(kind) = self.check_interrupts(io) {
+            let opcode = self.code.get(self.ip).copied().unwrap_or(END);
+            self.fail(kind, opcode);
+        }
+    }
+
+    fn check_interrupts(&mut self, io: &mut dyn RobotIo) -> Exec {
+        let sense = Sense {
+            x: io.recall(Register::X)?,
+            y: io.recall(Register::Y)?,
+            speed_x: io.recall(Register::SpeedX)?,
+            speed_y: io.recall(Register::SpeedY)?,
+            shield: io.recall(Register::Shield)?,
+            damage: io.recall(Register::Damage)?,
+            chronon: io.recall(Register::Chronon)?,
+            in_wall: io.in_wall(),
+            in_collision: io.in_collision(),
+        };
+        self.interrupts.check(&sense);
+        if !self.interrupts.enabled {
+            return Ok(());
+        }
+        // A queued interrupt runs first. Otherwise RADAR, RANGE and CHRONON
+        // are checked, in that order.
+        let handler = match self.interrupts.queue.pop() {
+            Some(next) => Some(next.handler),
+            None => self
+                .interrupts
+                .radar_fires(io.radar_distance())
+                .or_else(|| self.interrupts.range_fires(io.range_distance()))
+                .or_else(|| self.interrupts.chronon_fires(sense.chronon)),
+        };
+        if let Some(handler) = handler {
+            // Nothing has run yet this chronon, so the robot resumes at ip.
+            self.push_value(self.ip as i32)?;
+            self.enter_handler(handler);
+        }
+        Ok(())
+    }
+
+    /// Jumps to an interrupt handler and disables interrupts. The caller
+    /// has pushed the return address.
+    fn enter_handler(&mut self, handler: i32) {
+        // SETINT only installs handlers in 0..=4999.
+        self.ip = handler as usize;
+        self.interrupts.enabled = false;
+    }
+
+    /// After STORE to AIM, LOOK or SCAN, RoboWar 5 checks RADAR (AIM, SCAN)
+    /// and RANGE (AIM, LOOK) at once, and a hit calls the handler straight
+    /// away, returning to the instruction after the STORE.
+    fn turret_moved(&mut self, reg: Register, io: &mut dyn RobotIo) {
+        if !self.interrupts.enabled {
+            return;
+        }
+        let radar = matches!(reg, Register::Aim | Register::Scan);
+        let range = matches!(reg, Register::Aim | Register::Look);
+        if !radar && !range {
+            return;
+        }
+        let mut handler = None;
+        if radar {
+            handler = self.interrupts.radar_fires(io.radar_distance());
+        }
+        if handler.is_none() && range {
+            handler = self.interrupts.range_fires(io.range_distance());
+        }
+        if let Some(handler) = handler {
+            // STORE just popped two values, so there is room.
+            self.stack.push(self.return_address());
+            self.enter_handler(handler);
+            self.jumped = true;
+        }
+    }
+
     /// Runs the robot for one chronon: up to `budget` instructions (its
     /// processor speed), not counting free ones. Stops early on `SYNC` or an
     /// error (`END` is one). The VM keeps its state, so the next call
@@ -764,6 +860,7 @@ impl Vm {
             executed: 0,
             charged: 0,
         };
+        self.begin_chronon(io);
         while run.charged < budget && self.can_run() {
             let magic = self.fetch_execute(io);
             run.executed += 1;
@@ -1069,6 +1166,7 @@ impl Vm {
                     _ => io.store(reg, value)?,
                 }
                 self.stack.truncate(len - 2);
+                self.turret_moved(reg, io);
             }
             // RECALL: register -> value
             Instruction::Recall => {
@@ -1107,33 +1205,75 @@ impl Vm {
             }
 
             Instruction::IntOn => {
-                self.interrupts_enabled = true;
-                if let Some(&handler) = self.interrupt_queue.last() {
+                self.interrupts.enabled = true;
+                if let Some(next) = self.interrupts.queue.last().copied() {
                     self.push_value(self.return_address())?;
-                    self.interrupt_queue.pop();
-                    self.interrupts_enabled = false;
-                    // Handlers are checked when SETINT installs them.
-                    self.jump_to(handler as usize);
+                    self.interrupts.queue.pop();
+                    self.enter_handler(next.handler);
+                    self.jumped = true;
                 }
             }
-            Instruction::IntOff => self.interrupts_enabled = false,
+            Instruction::IntOff => self.interrupts.enabled = false,
             // RTI: return-address -> ; or, if another interrupt is queued,
             // goes straight to its handler and keeps the return address.
             Instruction::Rti => {
                 let ret = self.peek().ok_or(VmErrorKind::StackUnderflow)?;
-                self.interrupts_enabled = true;
-                if let Some(handler) = self.interrupt_queue.pop() {
-                    self.interrupts_enabled = false;
-                    self.jump_to(handler as usize);
+                self.interrupts.enabled = true;
+                if let Some(next) = self.interrupts.queue.pop() {
+                    self.enter_handler(next.handler);
+                    self.jumped = true;
                 } else {
                     let target = destination(ret)?;
                     self.stack.pop();
                     self.jump_to(target);
                 }
             }
-            Instruction::FlushInt => self.interrupt_queue.clear(),
-            Instruction::SetInt | Instruction::SetParam => {
-                return Err(VmErrorKind::NotImplemented(magic));
+            Instruction::FlushInt => self.interrupts.queue.clear(),
+            // SETINT: handler register -> ; a handler of -1 removes it.
+            Instruction::SetInt => {
+                self.need(2)?;
+                let len = self.stack.len();
+                let (handler, operand) = (self.stack[len - 2], self.stack[len - 1]);
+                if !(-1..=MAX_DESTINATION).contains(&handler) {
+                    return Err(VmErrorKind::JumpDestination);
+                }
+                let kind = Register::from_operand(operand)
+                    .and_then(Interrupt::from_register)
+                    .ok_or(VmErrorKind::IllegalSetint(operand))?;
+                let shield = if kind == Interrupt::Shield {
+                    io.recall(Register::Shield)?
+                } else {
+                    0
+                };
+                self.interrupts.set_handler(kind, handler, shield);
+                self.stack.truncate(len - 2);
+            }
+            // SETPARAM: value register ->
+            Instruction::SetParam => {
+                self.need(2)?;
+                let len = self.stack.len();
+                let (value, operand) = (self.stack[len - 2], self.stack[len - 1]);
+                let reg = Register::from_operand(operand);
+                match reg {
+                    Some(reg @ (Register::History | Register::Probe)) => {
+                        io.set_selector(reg, value)
+                    }
+                    _ => {
+                        let kind = reg
+                            .and_then(Interrupt::from_register)
+                            .filter(Interrupt::has_param)
+                            .ok_or(VmErrorKind::IllegalSetparam(operand))?;
+                        // The DAMAGE threshold can't be above the robot's
+                        // current damage.
+                        let value = if kind == Interrupt::Damage {
+                            value.min(io.recall(Register::Damage)?)
+                        } else {
+                            value
+                        };
+                        self.interrupts.set_param(kind, value);
+                    }
+                }
+                self.stack.truncate(len - 2);
             }
 
             Instruction::Beep => self.action.beep = true,
@@ -1160,7 +1300,16 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arena::interrupts::{Interrupt, Queued};
     use crate::arena::registers::Registers;
+
+    /// A queued ROBOTS interrupt with the given handler.
+    fn queued(handler: i32) -> Queued {
+        Queued {
+            kind: Interrupt::Robots,
+            handler,
+        }
+    }
 
     const END: i16 = 20110;
 
@@ -1517,9 +1666,9 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_instructions_report_an_error() {
-        let error = crash(&[1, 2, op(Instruction::SetInt)]);
-        assert_eq!(error.to_string(), "SETINT is not implemented yet");
+    fn unimplemented_registers_report_an_error() {
+        let error = crash(&[Register::Doppler.to_magic(), op(Instruction::Recall)]);
+        assert_eq!(error.to_string(), "DOPPLER' is not implemented yet");
     }
 
     #[test]
@@ -2040,23 +2189,23 @@ mod tests {
     #[test]
     fn inton_and_intoff_toggle_interrupts() {
         let mut vm = vm_with(&[op(I::IntOn), op(I::IntOff), op(I::IntOn), 1]);
-        assert!(!vm.interrupts_enabled);
+        assert!(!vm.interrupts.enabled);
         vm.step_instruction(&mut Registers::default());
-        assert!(vm.interrupts_enabled);
+        assert!(vm.interrupts.enabled);
         vm.step_instruction(&mut Registers::default());
-        assert!(!vm.interrupts_enabled);
+        assert!(!vm.interrupts.enabled);
     }
 
     #[test]
     fn inton_runs_a_queued_interrupt() {
         // 0: INTON  1: 111  2: (handler) 222
         let mut vm = vm_with(&[op(I::IntOn), 111, 222]);
-        vm.interrupt_queue = vec![2];
+        vm.interrupts.queue = vec![queued(2)];
         vm.step_instruction(&mut Registers::default());
         assert_eq!(vm.ip, 2);
         assert_eq!(vm.stack, vec![1]);
-        assert!(!vm.interrupts_enabled);
-        assert!(vm.interrupt_queue.is_empty());
+        assert!(!vm.interrupts.enabled);
+        assert!(vm.interrupts.queue.is_empty());
     }
 
     #[test]
@@ -2066,16 +2215,16 @@ mod tests {
         vm.run_chronon(2, &mut Registers::default());
         assert_eq!(vm.ip, 3);
         assert!(vm.stack.is_empty());
-        assert!(vm.interrupts_enabled);
+        assert!(vm.interrupts.enabled);
 
         // With another interrupt queued, RTI goes to its handler and keeps
         // the return address for it.
         let mut vm = vm_with(&[3, op(I::Rti), 111, 222]);
-        vm.interrupt_queue = vec![2];
+        vm.interrupts.queue = vec![queued(2)];
         vm.run_chronon(2, &mut Registers::default());
         assert_eq!(vm.ip, 2);
         assert_eq!(vm.stack, vec![3]);
-        assert!(!vm.interrupts_enabled);
+        assert!(!vm.interrupts.enabled);
 
         assert_eq!(crash_kind(&[op(I::Rti)]), VmErrorKind::StackUnderflow);
         assert_eq!(
@@ -2087,9 +2236,9 @@ mod tests {
     #[test]
     fn flushint_empties_the_queue() {
         let mut vm = vm_with(&[op(I::FlushInt), 1]);
-        vm.interrupt_queue = vec![1, 2, 3];
+        vm.interrupts.queue = vec![queued(1), queued(2), queued(3)];
         vm.step_instruction(&mut Registers::default());
-        assert!(vm.interrupt_queue.is_empty());
+        assert!(vm.interrupts.queue.is_empty());
     }
 
     #[test]
@@ -2113,10 +2262,10 @@ mod tests {
     fn reset_clears_battle_state_but_keeps_code() {
         let mut vm = vm_with(&[1, 2, 3, 0, op(I::VStore)]);
         vm.run_chronon(50, &mut Registers::default());
-        vm.interrupts_enabled = true;
+        vm.interrupts.enabled = true;
         vm.reset();
         assert_eq!(vm.code.len(), 5);
-        assert!(vm.stack.is_empty() && vm.error.is_none() && !vm.interrupts_enabled);
+        assert!(vm.stack.is_empty() && vm.error.is_none() && !vm.interrupts.enabled);
         assert_eq!(vm.vector[0], 0);
         assert_eq!(vm.ip, 0);
     }
@@ -2337,5 +2486,346 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    // ---- Interrupts ----
+
+    /// Registers plus a stub arena for the interrupt checks.
+    #[derive(Default)]
+    struct TestIo {
+        regs: Registers,
+        wall: bool,
+        collision: bool,
+        radar: Option<i32>,
+        range: Option<i32>,
+    }
+
+    impl RobotIo for TestIo {
+        fn recall(&mut self, reg: Register) -> Result<i32, VmErrorKind> {
+            self.regs.recall(reg)
+        }
+        fn store(&mut self, reg: Register, value: i32) -> Result<(), VmErrorKind> {
+            self.regs.store(reg, value)
+        }
+        fn set_selector(&mut self, reg: Register, value: i32) {
+            self.regs.set_selector(reg, value)
+        }
+        fn in_wall(&mut self) -> bool {
+            self.wall
+        }
+        fn in_collision(&mut self) -> bool {
+            self.collision
+        }
+        fn radar_distance(&mut self) -> Option<i32> {
+            self.radar
+        }
+        fn range_distance(&mut self) -> Option<i32> {
+            self.range
+        }
+    }
+
+    fn io() -> TestIo {
+        TestIo {
+            regs: Registers {
+                energy: 100,
+                max_energy: 100,
+                damage: 100,
+                shield: 50,
+                x: 150,
+                y: 150,
+                ..Registers::default()
+            },
+            ..TestIo::default()
+        }
+    }
+
+    #[test]
+    fn setint_installs_and_removes_handlers() {
+        let mut vm = vm_with(&[
+            7,
+            reg(Register::Collision),
+            op(I::SetInt),
+            -1,
+            reg(Register::Radar),
+            op(I::SetInt),
+            1,
+        ]);
+        vm.run_chronon(3, &mut io());
+        assert_eq!(vm.interrupts.handler(Interrupt::Collision), Some(7));
+        assert_eq!(vm.interrupts.handler(Interrupt::Radar), None);
+        assert!(vm.stack.is_empty());
+    }
+
+    #[test]
+    fn setint_rejects_bad_handlers_and_registers() {
+        assert_eq!(
+            crash_kind(&[5000, reg(Register::Wall), op(I::SetInt)]),
+            VmErrorKind::JumpDestination
+        );
+        assert_eq!(
+            crash_kind(&[-2, reg(Register::Wall), op(I::SetInt)]),
+            VmErrorKind::JumpDestination
+        );
+        let error = crash(&[5, reg(Register::Aim), op(I::SetInt)]);
+        assert_eq!(
+            error.kind,
+            VmErrorKind::IllegalSetint(i32::from(reg(Register::Aim)))
+        );
+        assert_eq!(error.to_string(), "Illegal 'SETINT' parameter AIM'");
+        // PROBE and HISTORY take a parameter but have no interrupt.
+        assert_eq!(
+            crash_kind(&[5, reg(Register::Probe), op(I::SetInt)]),
+            VmErrorKind::IllegalSetint(i32::from(reg(Register::Probe)))
+        );
+        assert_eq!(crash_kind(&[5, op(I::SetInt)]), VmErrorKind::StackUnderflow);
+    }
+
+    #[test]
+    fn setparam_sets_interrupt_parameters() {
+        let mut vm = vm_with(&[
+            100,
+            reg(Register::Top),
+            op(I::SetParam),
+            300,
+            reg(Register::Radar),
+            op(I::SetParam),
+            1,
+        ]);
+        vm.run_chronon(6, &mut io());
+        assert_eq!(vm.interrupts.param(Interrupt::Top), 100);
+        assert_eq!(vm.interrupts.param(Interrupt::Radar), 300);
+    }
+
+    #[test]
+    fn setparam_caps_damage_at_current_damage() {
+        let mut io = io();
+        io.regs.damage = 40;
+        let mut vm = vm_with(&[
+            90,
+            reg(Register::Damage),
+            op(I::SetParam),
+            30,
+            reg(Register::Damage),
+            op(I::SetParam),
+            1,
+        ]);
+        vm.run_chronon(3, &mut io);
+        assert_eq!(vm.interrupts.param(Interrupt::Damage), 40);
+        vm.run_chronon(3, &mut io);
+        assert_eq!(vm.interrupts.param(Interrupt::Damage), 30);
+    }
+
+    #[test]
+    fn setparam_chooses_history_and_probe_entries() {
+        let mut io = io();
+        io.regs.history[7] = 70;
+        // 7 HISTORY' SETPARAM  ENERGY' PROBE' SETPARAM  HISTORY' RECALL
+        let code = [
+            7,
+            reg(Register::History),
+            op(I::SetParam),
+            reg(Register::Energy),
+            reg(Register::Probe),
+            op(I::SetParam),
+            reg(Register::History),
+            op(I::Recall),
+            1,
+        ];
+        let mut vm = vm_with(&code);
+        vm.run_chronon(8, &mut io);
+        assert_eq!(vm.stack, vec![70]);
+        assert_eq!(io.regs.probe, Register::Energy);
+    }
+
+    #[test]
+    fn setparam_rejects_registers_without_a_parameter() {
+        for r in [Register::Wall, Register::Collision, Register::Aim] {
+            let error = crash(&[5, reg(r), op(I::SetParam)]);
+            assert_eq!(
+                error.kind,
+                VmErrorKind::IllegalSetparam(i32::from(reg(r))),
+                "{r:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!("Illegal 'SETPARAM' parameter {}", r.name())
+            );
+        }
+    }
+
+    /// 0: handler SETINT for `r`  3: INTON  4: 1  5: 0 JUMP back to 4
+    /// ... 10: the handler pushes 99 and SYNCs.
+    fn handler_program(r: Register) -> Vm {
+        let mut code = vec![10, reg(r), op(I::SetInt), op(I::IntOn), 1, 4, op(I::Jump)];
+        code.resize(10, op(I::Nop));
+        code.extend([99, op(I::Sync)]);
+        vm_with(&code)
+    }
+
+    #[test]
+    fn queued_interrupt_runs_at_the_start_of_the_next_chronon() {
+        let mut io = io();
+        let mut vm = handler_program(Register::Collision);
+        // Chronon 1: install, enable, loop.
+        vm.run_chronon(5, &mut io);
+        assert_eq!(vm.stack, vec![1]);
+        assert_eq!(vm.ip, 5);
+        // Chronon 2: a collision. The handler runs before anything else,
+        // with the return address (5) on the stack.
+        io.collision = true;
+        let run = vm.run_chronon(5, &mut io);
+        assert_eq!(vm.stack, vec![1, 5, 99]);
+        assert_eq!(run.charged, 2);
+        assert!(!vm.interrupts.enabled);
+        assert!(vm.interrupts.queue.is_empty());
+    }
+
+    #[test]
+    fn interrupts_wait_in_the_queue_while_disabled() {
+        let mut io = io();
+        // 0: 10 COLLISION' SETINT  3: 1  4: 3 JUMP  ... 10: 99 SYNC
+        let mut code = vec![
+            10,
+            reg(Register::Collision),
+            op(I::SetInt),
+            1,
+            3,
+            op(I::Jump),
+        ];
+        code.resize(10, op(I::Nop));
+        code.extend([99, op(I::Sync)]);
+        let mut vm = vm_with(&code);
+        vm.run_chronon(3, &mut io);
+        io.collision = true;
+        vm.run_chronon(3, &mut io);
+        assert_eq!(vm.interrupts.queue.len(), 1);
+        assert!(!vm.stack.contains(&99));
+        // INTON runs it straight away.
+        vm.code[3] = op(I::IntOn);
+        vm.ip = 3;
+        vm.step_instruction(&mut io);
+        assert_eq!(vm.ip, 10);
+        assert_eq!(vm.stack.last(), Some(&4));
+    }
+
+    #[test]
+    fn rti_returns_from_a_handler() {
+        let mut io = io();
+        // 0: 10 CHRONON' SETINT  3: INTON  4: 1  5: 4 JUMP  ... 10: 99 DROP RTI
+        let mut code = vec![
+            10,
+            reg(Register::Chronon),
+            op(I::SetInt),
+            op(I::IntOn),
+            1,
+            4,
+            op(I::Jump),
+        ];
+        code.resize(10, op(I::Nop));
+        code.extend([99, op(I::Drop), op(I::Rti)]);
+        let mut vm = vm_with(&code);
+        vm.run_chronon(5, &mut io); // 10 CHRONON' SETINT INTON 1
+        io.regs.start_chronon(1);
+        // CHRONON fires (param 0 <= 1): 99 DROP RTI, back to 5.
+        vm.run_chronon(3, &mut io);
+        assert_eq!(vm.stack, vec![1]);
+        assert_eq!(vm.ip, 5);
+        assert!(vm.interrupts.enabled);
+    }
+
+    #[test]
+    fn radar_range_and_chronon_fire_in_that_order() {
+        let cases: [(Option<i32>, Option<i32>, i32); 3] = [
+            (Some(50), Some(50), 20),
+            (None, Some(50), 30),
+            (None, None, 40),
+        ];
+        for (radar, range, handler) in cases {
+            let mut vm = vm_with(&[op(I::IntOn), 1, 1, op(I::Jump)]);
+            vm.code.resize(50, op(I::Sync));
+            vm.interrupts.set_handler(Interrupt::Radar, 20, 0);
+            vm.interrupts.set_handler(Interrupt::Range, 30, 0);
+            vm.interrupts.set_handler(Interrupt::Chronon, 40, 0);
+            let mut io = io();
+            vm.run_chronon(1, &mut io);
+            io.radar = radar;
+            io.range = range;
+            vm.begin_chronon(&mut io);
+            assert_eq!(vm.ip, handler as usize, "{radar:?} {range:?}");
+        }
+    }
+
+    #[test]
+    fn queued_interrupts_beat_radar() {
+        let mut vm = vm_with(&[op(I::IntOn), 1, 1, op(I::Jump)]);
+        vm.code.resize(50, op(I::Sync));
+        vm.interrupts.set_handler(Interrupt::Radar, 20, 0);
+        vm.interrupts.set_handler(Interrupt::Wall, 30, 0);
+        let mut io = io();
+        vm.run_chronon(1, &mut io);
+        io.radar = Some(10);
+        io.wall = true;
+        vm.begin_chronon(&mut io);
+        assert_eq!(vm.ip, 30);
+    }
+
+    #[test]
+    fn storing_aim_can_fire_range_mid_chronon() {
+        // 0: INTON  1: 90 AIM' STORE  4: 111  ... 20: 99 SYNC
+        let mut code = vec![op(I::IntOn), 90, reg(Register::Aim), op(I::Store), 111];
+        code.resize(20, op(I::Nop));
+        code.extend([99, op(I::Sync)]);
+        let mut vm = vm_with(&code);
+        vm.interrupts.set_handler(Interrupt::Range, 20, 0);
+        let mut io = io();
+        io.range = Some(100);
+        vm.run_chronon(50, &mut io);
+        // The STORE took effect, then the handler ran with return address 4.
+        assert_eq!(io.regs.aim, 90);
+        assert_eq!(vm.stack, vec![4, 99]);
+        assert!(!vm.interrupts.enabled);
+    }
+
+    #[test]
+    fn look_checks_only_range_and_scan_only_radar() {
+        for (r, radar, range, fires) in [
+            (Register::Look, Some(10), None, false),
+            (Register::Look, None, Some(10), true),
+            (Register::Scan, None, Some(10), false),
+            (Register::Scan, Some(10), None, true),
+        ] {
+            let mut code = vec![op(I::IntOn), 5, reg(r), op(I::Store), 111, op(I::Sync)];
+            code.resize(20, op(I::Nop));
+            code.extend([99, op(I::Sync)]);
+            let mut vm = vm_with(&code);
+            vm.interrupts.set_handler(Interrupt::Radar, 20, 0);
+            vm.interrupts.set_handler(Interrupt::Range, 20, 0);
+            let mut io = io();
+            io.radar = radar;
+            io.range = range;
+            vm.run_chronon(50, &mut io);
+            assert_eq!(vm.stack.contains(&99), fires, "{r:?} {radar:?} {range:?}");
+        }
+    }
+
+    #[test]
+    fn mid_chronon_checks_need_interrupts_enabled() {
+        let mut vm = vm_with(&[90, reg(Register::Aim), op(I::Store), 111, op(I::Sync)]);
+        vm.interrupts.set_handler(Interrupt::Range, 0, 0);
+        let mut io = io();
+        io.range = Some(1);
+        vm.run_chronon(50, &mut io);
+        assert_eq!(vm.stack, vec![111]);
+    }
+
+    #[test]
+    fn interrupt_entry_can_overflow_the_stack() {
+        let mut vm = vm_with(&[op(I::IntOn), 1, 1, op(I::Jump)]);
+        vm.interrupts.set_handler(Interrupt::Chronon, 0, 0);
+        let mut io = io();
+        vm.run_chronon(1, &mut io);
+        vm.stack = vec![0; 100];
+        vm.begin_chronon(&mut io);
+        assert_eq!(vm.error.unwrap().kind, VmErrorKind::StackOverflow);
     }
 }
