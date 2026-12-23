@@ -15,6 +15,7 @@
 //!    interrupts, and once one robot or team is left the battle runs for 20
 //!    more chronons.
 
+use super::icon_state::{self, IconState};
 use super::interrupts::Interrupt;
 use super::interrupts::Interrupts;
 use super::registers::{ARENA_MAX, HISTORY_SIZE, Registers, RobotIo};
@@ -63,6 +64,8 @@ pub enum DeathCause {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Death {
     pub chronon: i32,
+    /// Where the robot died, for the death animation.
+    pub at: (i32, i32),
     pub cause: DeathCause,
     /// Who the death is put down to, for kill points.
     pub killer: Killer,
@@ -135,6 +138,8 @@ pub struct RobotState {
     pub history_backup: [i32; HISTORY_SIZE + 1],
     /// Where the robot started, for Repeat Battle.
     pub start: (i32, i32),
+    /// Which of its icons the robot shows.
+    pub icon: IconState,
 }
 
 impl RobotState {
@@ -158,6 +163,7 @@ impl RobotState {
             history: [0; HISTORY_SIZE + 1],
             history_backup: [0; HISTORY_SIZE + 1],
             start: (0, 0),
+            icon: IconState::default(),
         }
     }
 
@@ -191,6 +197,7 @@ impl RobotState {
         self.wall = false;
         self.last_hitter = None;
         self.start = start;
+        self.icon = IconState::default();
     }
 
     fn can_act(&self) -> bool {
@@ -223,6 +230,7 @@ impl RobotState {
         };
         self.death = Some(Death {
             chronon,
+            at: (self.registers.x, self.registers.y),
             cause,
             killer,
         });
@@ -759,6 +767,9 @@ impl Arena {
             if robot.stunned > 0 {
                 robot.stunned -= 1;
             }
+            if robot.collision.is_some() && robot.hardware.collision_icon != 0 {
+                robot.icon.flash(icon_state::COLLISION);
+            }
         }
         self.advance_shots();
         for robot in &mut self.robots {
@@ -787,6 +798,9 @@ impl Arena {
                 damage: &mut r.registers.damage,
                 stunned: &mut r.stunned,
                 last_hitter: &mut r.last_hitter,
+                icon: &mut r.icon,
+                hit_icon: r.hardware.hit_icon != 0,
+                block_icon: r.hardware.block_icon != 0,
             })
             .collect();
         self.shots.advance(self.chronon, &mut victims);
@@ -822,6 +836,7 @@ impl Arena {
             let robot = &mut self.robots[i];
             if robot.stunned == 0 {
                 let max_shield = i32::from(robot.hardware.shield);
+                let shield_was = robot.registers.shield;
                 let r = &mut robot.registers;
                 // Shields drain 2 per chronon above the robot's maximum,
                 // otherwise 1 every other chronon.
@@ -832,6 +847,10 @@ impl Arena {
                         r.shield -= 1;
                     }
                 }
+                robot
+                    .icon
+                    .update_shield(shield_was, robot.hardware.shield_icon != 0);
+                let r = &mut robot.registers;
                 if r.energy != r.max_energy {
                     if r.energy >= OVERLOAD_ENERGY || !overloading {
                         r.energy = (r.energy + ENERGY_REGEN).min(r.max_energy);
@@ -847,6 +866,7 @@ impl Arena {
                     r.turret_y += r.speed_y;
                 }
             }
+            robot.icon.end_flash();
             self.collide(i);
             self.touch_walls(i);
         }
@@ -942,6 +962,9 @@ impl Arena {
             let robot = &mut self.robots[i];
             robot.vm = vm;
             robot.registers = regs;
+            if let Some(n) = robot.vm.action.set_icon.take() {
+                robot.icon.set_by_code(n);
+            }
             if let Some(error) = robot.vm.error {
                 let report = BugReport {
                     robot: i,
@@ -1023,6 +1046,7 @@ impl Arena {
 
     fn handle_death(&mut self, i: usize) {
         let robot = &mut self.robots[i];
+        robot.icon.die(robot.hardware.death_icon == 1);
         (robot.registers.x, robot.registers.y) = GRAVEYARD;
         // Kill credit: not for wall or collision deaths, or for killing
         // yourself or a teammate.
@@ -1862,6 +1886,84 @@ mod tests {
         let before = regs(&arena, 1).damage;
         arena.step();
         assert_eq!(regs(&arena, 1).damage, before - 6);
+    }
+
+    /// The hit, block and death flags all off; `on` picks which to set.
+    fn icon_flags(arena: &mut Arena, i: usize, on: &[&str]) {
+        let hw = &mut arena.robots[i].hardware;
+        for (name, flag) in [
+            ("shield", &mut hw.shield_icon),
+            ("death", &mut hw.death_icon),
+            ("hit", &mut hw.hit_icon),
+            ("block", &mut hw.block_icon),
+            ("collision", &mut hw.collision_icon),
+        ] {
+            *flag = u8::from(on.contains(&name));
+        }
+    }
+
+    #[test]
+    fn icon_instructions_choose_the_icon() {
+        let icon6 = Instruction::Icon(6).to_magic();
+        let mut arena = arena(&[robot(&[icon6, SYNC, 1, JUMP], 5), robot(&IDLE, 5)]);
+        put(&mut arena, 0, 100, 100);
+        put(&mut arena, 1, 200, 200);
+        assert_eq!(arena.robots[0].icon.shown, icon_state::STANDARD);
+        arena.step();
+        assert_eq!(arena.robots[0].icon.shown, 6);
+    }
+
+    #[test]
+    fn a_landing_shot_flashes_the_hit_or_block_icon_for_a_chronon() {
+        for (shield, slot) in [(0, icon_state::HIT), (50, icon_state::BLOCK)] {
+            let mut arena = sensing(&store_op(Register::Laser, 30), &[(250, 150)], (150, 150));
+            arena.robots[0].hardware.lasers = 1;
+            icon_flags(&mut arena, 1, &["hit", "block"]);
+            arena.robots[1].registers.shield = shield;
+            arena.step();
+            assert_eq!(arena.robots[1].icon.shown, icon_state::STANDARD);
+            arena.step();
+            assert_eq!(arena.robots[1].icon.shown, slot);
+            arena.step();
+            assert_ne!(arena.robots[1].icon.shown, slot);
+        }
+        // Without the flag, no flash.
+        let mut arena = sensing(&store_op(Register::Laser, 30), &[(250, 150)], (150, 150));
+        arena.robots[0].hardware.lasers = 1;
+        icon_flags(&mut arena, 1, &[]);
+        arena.step();
+        arena.step();
+        assert_eq!(arena.robots[1].icon.shown, icon_state::STANDARD);
+    }
+
+    #[test]
+    fn collisions_flash_and_shields_switch_the_icon() {
+        let mut arena = arena(&[robot(&IDLE, 5), robot(&IDLE, 5)]);
+        put(&mut arena, 0, 100, 100);
+        put(&mut arena, 1, 110, 100);
+        icon_flags(&mut arena, 0, &["collision"]);
+        icon_flags(&mut arena, 1, &["shield"]);
+        arena.robots[1].registers.shield = 10;
+        arena.step();
+        assert_eq!(arena.robots[0].icon.shown, icon_state::COLLISION);
+        assert_eq!(arena.robots[1].icon.shown, icon_state::SHIELD);
+    }
+
+    #[test]
+    fn dying_shows_the_death_icon_where_the_robot_died() {
+        let mut arena = arena(&[robot(&IDLE, 5), robot(&IDLE, 5), robot(&IDLE, 5)]);
+        put(&mut arena, 0, 100, 100);
+        put(&mut arena, 1, 200, 200);
+        put(&mut arena, 2, 50, 250);
+        icon_flags(&mut arena, 1, &["death"]);
+        icon_flags(&mut arena, 2, &[]);
+        arena.robots[1].registers.damage = 0;
+        arena.robots[2].registers.damage = 0;
+        arena.step();
+        let death = arena.robots[1].death.as_ref().unwrap();
+        assert_eq!(death.at, (200, 200));
+        assert_eq!(arena.robots[1].icon.shown, icon_state::DEATH);
+        assert_eq!(arena.robots[2].icon.shown, icon_state::STANDARD);
     }
 
     #[test]

@@ -1,17 +1,27 @@
 //! Drawing the arena with cairo, the way RoboWar 5's battle loop paints it
 //! (`MainWindow.frm`, the shot manager and robot painting in `Combat()`).
 
+use std::path::Path;
+
 use gtk::cairo;
 use gtk4 as gtk;
 
 use crate::arena::engine::Arena;
+use crate::arena::robot::{Robot, SLOTS};
 use crate::arena::shots::{Hit, ShotKind};
+use crate::icon::{Icon, decode_ico};
 
 /// The arena is 300 × 300 pixels.
 pub const ARENA_SIZE: f64 = 300.0;
-/// Robots are drawn as discs for now (VB draws 32 × 32 icons); small
-/// enough that the 10-pixel turret shows.
+/// A robot without a usable icon is drawn as a disc; small enough that the
+/// 10-pixel turret shows.
 const ROBOT_RADIUS: f64 = 8.0;
+/// Robot icons are 32 × 32, centred on the robot.
+const ICON_SIZE: f64 = 32.0;
+const HALF_ICON: f64 = ICON_SIZE / 2.0;
+/// The death animation: the icon's quarters fly apart 1 pixel a chronon
+/// for this many chronons (VB's `DeathAnimation`, while `RobotAlive` > 237).
+const DEATH_FRAMES: i32 = 17;
 
 type Rgb = (f64, f64, f64);
 
@@ -25,7 +35,7 @@ const BLAST_FILL: Rgb = (0.635, 0.631, 0.631);
 const MEGANUKE_FILL: Rgb = (1.0, 0.753, 1.0);
 const MEGANUKE_RING: Rgb = (1.0, 0.5, 1.0);
 
-/// Stand-in robot colours until robot icons are drawn.
+/// Disc colours for robots whose icons can't be loaded.
 const ROBOT_COLOURS: [Rgb; 6] = [
     (0.85, 0.2, 0.2),
     (0.2, 0.45, 0.9),
@@ -57,8 +67,92 @@ fn line(cr: &cairo::Context, (x1, y1): (f64, f64), (x2, y2): (f64, f64), colour:
     let _ = cr.stroke();
 }
 
-/// Draws the arena into a `width` × `height` area, scaled to fit.
-pub fn draw(cr: &cairo::Context, arena: &Arena, width: i32, height: i32) {
+/// A robot's ten icons, ready to paint; `None` where neither the robot nor
+/// the bundled fallback has a usable one.
+#[derive(Clone, Default)]
+pub struct RobotIcons(pub [Option<cairo::ImageSurface>; SLOTS]);
+
+impl RobotIcons {
+    /// The robot's own icons, with RoboWar 5's fallbacks for the ones it
+    /// lacks (`MasterIconHandler`): `n#0.ico` and `n#1.ico` for robot `n`'s
+    /// standard and shield icons, `NoIcon#c.ico` for icons 2–9.
+    pub fn load(robot: &Robot, slot: usize, icons_dir: &Path) -> Self {
+        let n = slot % 6 + 1;
+        Self(std::array::from_fn(|c| {
+            let own = robot.icons[c].as_deref().and_then(|b| decode_ico(b).ok());
+            let fallback = || {
+                let name = match c {
+                    0 | 1 => format!("{n}#{c}.ico"),
+                    _ => format!("NoIcon#{c}.ico"),
+                };
+                std::fs::read(icons_dir.join(name))
+                    .ok()
+                    .and_then(|b| decode_ico(&b).ok())
+            };
+            own.or_else(fallback).and_then(|icon| surface(&icon).ok())
+        }))
+    }
+
+    pub fn get(&self, slot: u8) -> Option<&cairo::ImageSurface> {
+        self.0.get(usize::from(slot))?.as_ref()
+    }
+}
+
+/// An icon as a cairo image (premultiplied ARGB).
+pub fn surface(icon: &Icon) -> Result<cairo::ImageSurface, cairo::Error> {
+    let mut surface =
+        cairo::ImageSurface::create(cairo::Format::ARgb32, icon.width as i32, icon.height as i32)?;
+    let stride = surface.stride() as usize;
+    {
+        let mut data = surface.data().map_err(|_| cairo::Error::SurfaceFinished)?;
+        for y in 0..icon.height {
+            for x in 0..icon.width {
+                let p = icon.pixel(x, y);
+                let a = p >> 24;
+                let pre = |shift: u32| ((p >> shift) & 0xFF) * a / 255;
+                let argb = (a << 24) | (pre(16) << 16) | (pre(8) << 8) | pre(0);
+                let at = y * stride + 4 * x;
+                data[at..at + 4].copy_from_slice(&argb.to_ne_bytes());
+            }
+        }
+    }
+    surface.mark_dirty();
+    Ok(surface)
+}
+
+/// Paints the `w` × `h` part of `icon` at (`sx`, `sy`) with its top left at
+/// (`x`, `y`), keeping the pixels sharp when scaled.
+fn paint_icon(
+    cr: &cairo::Context,
+    icon: &cairo::ImageSurface,
+    (x, y): (f64, f64),
+    (sx, sy, w, h): (f64, f64, f64, f64),
+) {
+    cr.save().ok();
+    cr.rectangle(x, y, w, h);
+    cr.clip();
+    if cr.set_source_surface(icon, x - sx, y - sy).is_ok() {
+        cr.source().set_filter(cairo::Filter::Nearest);
+        let _ = cr.paint();
+    }
+    cr.restore().ok();
+}
+
+/// Draws a robot icon, `size` pixels square, centred in a `width` ×
+/// `height` area (the roster's thumbnails).
+pub fn draw_thumbnail(cr: &cairo::Context, icon: &cairo::ImageSurface, width: i32, height: i32) {
+    let scale = f64::from(width.min(height)) / ICON_SIZE;
+    cr.translate(
+        (f64::from(width) - ICON_SIZE * scale) / 2.0,
+        (f64::from(height) - ICON_SIZE * scale) / 2.0,
+    );
+    cr.scale(scale, scale);
+    paint_icon(cr, icon, (0.0, 0.0), (0.0, 0.0, ICON_SIZE, ICON_SIZE));
+}
+
+/// Draws the arena into a `width` × `height` area, scaled to fit. `icons`
+/// holds each robot's icons, in arena order.
+pub fn draw(cr: &cairo::Context, arena: &Arena, icons: &[RobotIcons], width: i32, height: i32) {
     let size = f64::from(width.min(height));
     let scale = size / ARENA_SIZE;
     cr.save().ok();
@@ -77,7 +171,8 @@ pub fn draw(cr: &cairo::Context, arena: &Arena, width: i32, height: i32) {
     cr.clip();
 
     draw_shots(cr, arena);
-    draw_robots(cr, arena);
+    draw_robots(cr, arena, icons);
+    draw_deaths(cr, arena, icons);
     cr.restore().ok();
 }
 
@@ -139,20 +234,21 @@ fn draw_shots(cr: &cairo::Context, arena: &Arena) {
     }
 }
 
-fn draw_robots(cr: &cairo::Context, arena: &Arena) {
+fn draw_robots(cr: &cairo::Context, arena: &Arena, icons: &[RobotIcons]) {
     for (i, robot) in arena.robots.iter().enumerate() {
         if !robot.alive {
             continue;
         }
         let r = &robot.registers;
         let (x, y) = (f64::from(r.x), f64::from(r.y));
-        let colour = ROBOT_COLOURS[i % ROBOT_COLOURS.len()];
-        cr.set_line_width(1.5);
-        circle(cr, x, y, ROBOT_RADIUS, Some(colour), BLACK);
-        // The shield, as a ring.
-        if r.shield > 0 {
-            cr.set_line_width(1.0);
-            circle(cr, x, y, ROBOT_RADIUS + 2.0, None, (0.3, 0.6, 1.0));
+        match icons.get(i).and_then(|set| set.get(robot.icon.shown)) {
+            Some(icon) => paint_icon(
+                cr,
+                icon,
+                (x - HALF_ICON, y - HALF_ICON),
+                (0.0, 0.0, ICON_SIZE, ICON_SIZE),
+            ),
+            None => draw_disc(cr, i, x, y, r.shield > 0),
         }
         cr.set_line_width(1.0);
         let tip = (f64::from(r.turret_x), f64::from(r.turret_y));
@@ -161,16 +257,54 @@ fn draw_robots(cr: &cairo::Context, arena: &Arena) {
             2 => circle(cr, tip.0, tip.1, 1.0, None, BLACK),
             _ => {}
         }
-        // The robot's slot number, until icons are drawn.
-        set(cr, (1.0, 1.0, 1.0));
-        cr.set_font_size(9.0);
-        let label = (i + 1).to_string();
-        if let Ok(ext) = cr.text_extents(&label) {
-            cr.move_to(
-                x - ext.width() / 2.0 - ext.x_bearing(),
-                y + ext.height() / 2.0,
-            );
-            let _ = cr.show_text(&label);
+    }
+}
+
+/// The death animation: the robot's last icon breaks into quarters that
+/// fly apart from where it died, starting the chronon it dies.
+fn draw_deaths(cr: &cairo::Context, arena: &Arena, icons: &[RobotIcons]) {
+    for (i, robot) in arena.robots.iter().enumerate() {
+        let Some(death) = robot.death.as_ref().filter(|_| !robot.alive) else {
+            continue;
+        };
+        let d = arena.chronon - death.chronon - 1;
+        if !(0..=DEATH_FRAMES).contains(&d) {
+            continue;
         }
+        let Some(icon) = icons.get(i).and_then(|set| set.get(robot.icon.shown)) else {
+            continue;
+        };
+        let (x, y) = (f64::from(death.at.0), f64::from(death.at.1));
+        let (d, h) = (f64::from(d), HALF_ICON);
+        for (to, from) in [
+            ((x - d - h, y - d - h), (0.0, 0.0)),
+            ((x + d, y - d - h), (h, 0.0)),
+            ((x + d, y + d), (h, h)),
+            ((x - d - h, y + d), (0.0, h)),
+        ] {
+            paint_icon(cr, icon, to, (from.0, from.1, h, h));
+        }
+    }
+}
+
+/// A numbered disc, for a robot whose icon can't be loaded.
+fn draw_disc(cr: &cairo::Context, i: usize, x: f64, y: f64, shield: bool) {
+    let colour = ROBOT_COLOURS[i % ROBOT_COLOURS.len()];
+    cr.set_line_width(1.5);
+    circle(cr, x, y, ROBOT_RADIUS, Some(colour), BLACK);
+    if shield {
+        cr.set_line_width(1.0);
+        circle(cr, x, y, ROBOT_RADIUS + 2.0, None, (0.3, 0.6, 1.0));
+    }
+    // The robot's slot number.
+    set(cr, (1.0, 1.0, 1.0));
+    cr.set_font_size(9.0);
+    let label = (i + 1).to_string();
+    if let Ok(ext) = cr.text_extents(&label) {
+        cr.move_to(
+            x - ext.width() / 2.0 - ext.x_bearing(),
+            y + ext.height() / 2.0,
+        );
+        let _ = cr.show_text(&label);
     }
 }

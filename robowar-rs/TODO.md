@@ -15,7 +15,7 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 | RoboTalk VM (`arena/vm.rs`, `registers.rs`, `interrupts.rs`) | Done (P0, P1) |
 | Battle engine (`arena/engine.rs`, `sensors.rs`, `shots.rs`, `scoring.rs`, `rng.rs`) | Done (P2), with preferences applied |
 | RoboTalk compiler and decompiler (`arena/compiler.rs`) | Done (P3); sample robots compile to the code VB stored |
-| Arena UI (`ui/arena_view.rs`, main window) | Battles run and are drawn; File menu (New, Load, Duplicate, Save As, Close, Rename, Delete) works; icons, sound and death animation remain (P4) |
+| Arena UI (`ui/arena_view.rs`, main window) | Battles run and are drawn; File menu works; robots drawn with their icons and the death animation; sound and History remain (P4) |
 | Drafting Board | Opens the selected robot (modal, as in VB), compiles into the roster and saves the `.rwr`, selects the bad token, counts instructions; editing features remain (P5) |
 | Hardware Store | Spin buttons with an invented point formula; results are thrown away (P5) |
 | Debugger, Tournament, Test Tourney, History, Icon, Results, file dialogs | Mock windows that **nothing opens**; none have working logic (P6, P7) |
@@ -128,7 +128,7 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 ## P4: Arena UI (§8)
 
 - [x] Draw the arena (300×300, scaled; `ui/arena_view.rs`): VB's shot visuals (missile lines, hellbore and hit dots, stunner crosses, growing blast rings, mine rings, laser beams), robots as numbered discs with a shield ring and the turret line/dot/none
-- [ ] Robot icons from the `.rwr` files in place of the discs
+- [x] Robot icons from the `.rwr` files in place of the discs (`icon.rs` decodes the `.ico` images; VB's `n#0`/`n#1`/`NoIcon#c` fallbacks; icon 0 beside each roster name). The engine tracks the icon shown (`arena/icon_state.rs`): ICON0–9, the automatic shield icon, one-chronon collision/block/hit flashes and the death icon, each behind the robot's flag
 - [x] Animation loop at the chosen speed (Slowest 2, Slower 12, Slow 30, Normal 70 chronons/second; Fast; No Display and Ultra skip drawing), saved as VB's `battle_speed`
 - [x] Roster of 6 (`roster.rs`, File menu): New (copies `Standard.RWR`), Load (`gtk::FileDialog`), Duplicate (shares the file and team), Save As (adds the copy), Close, Rename (renames the file, asks before replacing), Delete (asks, deletes the file). Robots added from the bundled samples are unsaved copies until Save As, so compiling never changes the bundled files
 - [x] Each robot's energy and damage, or its death status; score; chronon counter; chronons per second
@@ -140,7 +140,8 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 - [ ] Sound on/off; Auto No Sound
 - [x] Preference toggles: 1500-chronon limit, Disallow Move and Shoot, Allow < −200 Energy, Mac scoring; saved to the user config folder through `config::save_preferences`
 - [ ] Drag robots while debugging
-- [ ] Death animation and sounds
+- [x] Death animation: the last icon's quarters fly apart for 17 chronons from where the robot died (`DeathAnimation`)
+- [ ] Death sounds (with the Recording Studio, P5)
 
 ## P5: Stations
 

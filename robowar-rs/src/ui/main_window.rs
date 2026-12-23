@@ -15,7 +15,7 @@ use crate::arena::robot::{Robot, load_sample_robots};
 use crate::config::{Preferences, load_preferences, save_preferences};
 use crate::roster::{self, Entry, Roster};
 use crate::ui::about::create_about_window;
-use crate::ui::arena_view;
+use crate::ui::arena_view::{self, RobotIcons};
 use crate::ui::drafting_board::create_drafting_board;
 use crate::ui::hardware::create_hardware_window;
 use crate::ui::tutorial::create_tutorial_window;
@@ -149,6 +149,8 @@ struct Battle {
     /// The robots and the selected one, which Edit Code and the File menu
     /// act on.
     roster: Roster,
+    /// Each roster robot's icons, decoded when the roster changes.
+    icons: Vec<RobotIcons>,
     prefs: Preferences,
     speed: Speed,
     /// Whether the timer is running the battle (Battle pressed, not Halt).
@@ -174,6 +176,13 @@ impl Battle {
             self.arena.add_robot(robot);
             self.arena.robots[i].team = teams.get(i).copied().unwrap_or(0);
         }
+        let icons_dir = get_icons_path();
+        self.icons = self
+            .roster
+            .robots()
+            .enumerate()
+            .map(|(i, robot)| RobotIcons::load(robot, i, &icons_dir))
+            .collect();
         self.fought = false;
     }
 
@@ -286,6 +295,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     let battle = Rc::new(RefCell::new(Battle {
         arena: Arena::new(),
         roster: Roster::default(),
+        icons: Vec::new(),
         speed: Speed::from_preference(prefs.battle_speed),
         prefs,
         playing: false,
@@ -451,7 +461,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         area.set_draw_func(move |_, cr, w, h| {
             let b = battle.borrow();
             if b.speed.draws() || !b.playing {
-                arena_view::draw(cr, &b.arena, w, h);
+                arena_view::draw(cr, &b.arena, &b.icons, w, h);
             }
         });
     }
@@ -754,6 +764,20 @@ fn rebuild_roster(shared: &Shared) {
     for (i, (name, team, path)) in names.into_iter().enumerate() {
         let line = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        // The robot's standard icon, as VB shows beside each name.
+        let thumbnail = gtk::DrawingArea::new();
+        thumbnail.set_content_width(24);
+        thumbnail.set_content_height(24);
+        if let Some(icon) = battle
+            .borrow()
+            .icons
+            .get(i)
+            .and_then(|set| set.get(0))
+            .cloned()
+        {
+            thumbnail.set_draw_func(move |_, cr, w, h| arena_view::draw_thumbnail(cr, &icon, w, h));
+        }
+        top.append(&thumbnail);
         let name_label = gtk::Label::new(Some(&format!("{}. {name}", i + 1)));
         name_label.set_hexpand(true);
         name_label.set_halign(gtk::Align::Start);

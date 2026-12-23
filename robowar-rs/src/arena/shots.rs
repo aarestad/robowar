@@ -6,6 +6,7 @@
 //! in between. Explosions (explosive bullets, TacNukes, MegaNukes) do their
 //! damage in the pass where they go off.
 
+use super::icon_state::{self, IconState};
 use super::sensors::{cosine, sine};
 
 /// What a pending hit does to the robot it hit.
@@ -97,6 +98,11 @@ pub struct Victim<'a> {
     pub damage: &'a mut i32,
     pub stunned: &'a mut i32,
     pub last_hitter: &'a mut Option<usize>,
+    /// The icon shown, and whether the robot flashes its hit and block
+    /// icons when a shot lands.
+    pub icon: &'a mut IconState,
+    pub hit_icon: bool,
+    pub block_icon: bool,
 }
 
 impl Victim<'_> {
@@ -396,7 +402,14 @@ fn hit(shot: &mut Shot, h: Hit, robots: &mut [Victim]) {
     shot.kind = ShotKind::Hit(h);
 }
 
+/// A pending hit lands. The robot flashes its hit icon, or its block icon
+/// when the shield took all of it (VB's shot manager).
 fn apply(h: Hit, power: i32, robots: &mut [Victim]) {
+    let flash = |v: &mut Victim, slot: u8, wanted: bool| {
+        if wanted {
+            v.icon.flash(slot);
+        }
+    };
     match h {
         Hit::Damage(r) => {
             let v = &mut robots[r];
@@ -404,10 +417,25 @@ fn apply(h: Hit, power: i32, robots: &mut [Victim]) {
             if *v.shield < 0 {
                 *v.damage += *v.shield;
                 *v.shield = 0;
+                let wanted = v.hit_icon;
+                flash(v, icon_state::HIT, wanted);
+            } else {
+                let wanted = v.block_icon;
+                flash(v, icon_state::BLOCK, wanted);
             }
         }
-        Hit::Stun(r) => *robots[r].stunned += power,
-        Hit::ShieldBreak(r) => *robots[r].shield = 0,
+        Hit::Stun(r) => {
+            let v = &mut robots[r];
+            *v.stunned += power;
+            let wanted = v.hit_icon;
+            flash(v, icon_state::HIT, wanted);
+        }
+        Hit::ShieldBreak(r) => {
+            let v = &mut robots[r];
+            *v.shield = 0;
+            let wanted = v.hit_icon;
+            flash(v, icon_state::HIT, wanted);
+        }
     }
 }
 
@@ -436,6 +464,7 @@ mod tests {
         damage: i32,
         stunned: i32,
         last_hitter: Option<usize>,
+        icon: IconState,
     }
 
     fn bot(x: i32, y: i32) -> Bot {
@@ -447,6 +476,7 @@ mod tests {
             damage: 100,
             stunned: 0,
             last_hitter: None,
+            icon: IconState::default(),
         }
     }
 
@@ -461,6 +491,9 @@ mod tests {
                 damage: &mut b.damage,
                 stunned: &mut b.stunned,
                 last_hitter: &mut b.last_hitter,
+                icon: &mut b.icon,
+                hit_icon: true,
+                block_icon: true,
             })
             .collect();
         shots.advance(chronon, &mut v);

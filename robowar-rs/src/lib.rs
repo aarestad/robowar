@@ -1,5 +1,6 @@
 pub mod arena;
 pub mod config;
+pub mod icon;
 pub mod roster;
 pub mod ui;
 

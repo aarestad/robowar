@@ -45,11 +45,12 @@ impl Default for RobotHardware {
             lasers: 0,
             probes: 0,
             reserved: 0,
-            shield_icon: 0,
-            death_icon: 1,
-            hit_icon: 2,
-            block_icon: 3,
-            collision_icon: 4,
+            // The automatic-icon flags (0 or 1), as in `Standard.RWR`.
+            shield_icon: 1,
+            death_icon: 0,
+            hit_icon: 0,
+            block_icon: 0,
+            collision_icon: 0,
         }
     }
 }
