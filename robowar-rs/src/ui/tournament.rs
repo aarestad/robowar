@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use gtk4 as gtk;
 
-use crate::arena::robot::{load_sample_robots, Robot};
+use crate::arena::robot::{Robot, load_sample_robots};
 
 #[derive(Clone)]
 pub struct TournamentState {

@@ -1,8 +1,8 @@
 //! Drawing the arena with cairo, the way RoboWar 5's battle loop paints it
 //! (`MainWindow.frm`, the shot manager and robot painting in `Combat()`).
 
-use gtk4 as gtk;
 use gtk::cairo;
+use gtk4 as gtk;
 
 use crate::arena::engine::Arena;
 use crate::arena::shots::{Hit, ShotKind};
@@ -103,7 +103,14 @@ fn draw_shots(cr: &cairo::Context, arena: &Arena) {
             }
             ShotKind::TacNuke => circle(cr, x, y, (5.0 * age).max(1.0), Some(BLAST_FILL), GRAY),
             ShotKind::MegaNuke => {
-                circle(cr, x, y, (5.0 * age).max(1.0), Some(MEGANUKE_FILL), MEGANUKE_RING);
+                circle(
+                    cr,
+                    x,
+                    y,
+                    (5.0 * age).max(1.0),
+                    Some(MEGANUKE_FILL),
+                    MEGANUKE_RING,
+                );
             }
             ShotKind::Mine => {
                 circle(cr, x, y, 4.0, None, BLACK);
@@ -159,7 +166,10 @@ fn draw_robots(cr: &cairo::Context, arena: &Arena) {
         cr.set_font_size(9.0);
         let label = (i + 1).to_string();
         if let Ok(ext) = cr.text_extents(&label) {
-            cr.move_to(x - ext.width() / 2.0 - ext.x_bearing(), y + ext.height() / 2.0);
+            cr.move_to(
+                x - ext.width() / 2.0 - ext.x_bearing(),
+                y + ext.height() / 2.0,
+            );
             let _ = cr.show_text(&label);
         }
     }

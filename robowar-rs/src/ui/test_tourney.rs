@@ -19,7 +19,7 @@ pub fn create_test_tourney_window(app: &gtk::Application) -> gtk::Window {
     main_box.append(&title);
 
     let desc = gtk::Label::new(Some(
-        "This is a quick test mode where two robots battle\neach other repeatedly to test performance."
+        "This is a quick test mode where two robots battle\neach other repeatedly to test performance.",
     ));
     desc.set_justify(gtk::Justification::Center);
     main_box.append(&desc);

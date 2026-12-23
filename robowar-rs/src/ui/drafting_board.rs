@@ -151,7 +151,7 @@ pub fn create_drafting_board(
     info_box.append(&help_title);
 
     let help_text = gtk::Label::new(Some(
-        "Labels: name:\nIF: a b > label If\nMath: a b +\nFire: 1 fire' sto\nJump: label jump\nReturn: return"
+        "Labels: name:\nIF: a b > label If\nMath: a b +\nFire: 1 fire' sto\nJump: label jump\nReturn: return",
     ));
     help_text.set_selectable(true);
     info_box.append(&help_text);

@@ -11,8 +11,8 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 
 use crate::arena::engine::Arena;
-use crate::arena::robot::{load_sample_robots, Robot};
-use crate::config::{load_preferences, save_preferences, Preferences};
+use crate::arena::robot::{Robot, load_sample_robots};
+use crate::config::{Preferences, load_preferences, save_preferences};
 use crate::ui::about::create_about_window;
 use crate::ui::arena_view;
 use crate::ui::drafting_board::create_drafting_board;
@@ -269,7 +269,12 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     let speed_names: Vec<&str> = Speed::ALL.iter().map(|s| s.label()).collect();
     let speed_drop = gtk::DropDown::from_strings(&speed_names);
     let current_speed = battle.borrow().speed;
-    speed_drop.set_selected(Speed::ALL.iter().position(|&s| s == current_speed).unwrap_or(3) as u32);
+    speed_drop.set_selected(
+        Speed::ALL
+            .iter()
+            .position(|&s| s == current_speed)
+            .unwrap_or(3) as u32,
+    );
     let options_btn = gtk::MenuButton::builder().label("Options").build();
     let reset_history_btn = gtk::Button::with_label("Reset History");
     let tutorial_btn = gtk::Button::with_label("Tutorial");
@@ -570,7 +575,9 @@ fn play(shared: &Shared) {
     let speed = battle.borrow().speed;
     let interval = speed
         .chronons_per_second()
-        .map_or(Duration::from_millis(16), |cps| Duration::from_millis(1000 / cps));
+        .map_or(Duration::from_millis(16), |cps| {
+            Duration::from_millis(1000 / cps)
+        });
     let tick_shared = shared.clone();
     let id = glib::timeout_add_local(interval, move || {
         let (battle, _) = &tick_shared;
@@ -639,9 +646,11 @@ fn refresh(shared: &Shared) {
     } else {
         String::new()
     });
-    view.battle_btn.set_label(if b.playing { "Halt" } else { "Battle" });
+    view.battle_btn
+        .set_label(if b.playing { "Halt" } else { "Battle" });
     let idle = !a.running;
-    view.add_box.set_sensitive(idle && b.roster.len() < MAX_ROBOTS);
+    view.add_box
+        .set_sensitive(idle && b.roster.len() < MAX_ROBOTS);
     view.edit_btn.set_sensitive(idle && b.selected.is_some());
     for (row, robot) in view.rows.borrow().iter().zip(&a.robots) {
         let r = &robot.registers;
@@ -661,7 +670,11 @@ fn refresh(shared: &Shared) {
         };
         view.status.set_text(&text);
     } else if a.running {
-        view.status.set_text(if b.playing { "Battle in progress" } else { "Halted" });
+        view.status.set_text(if b.playing {
+            "Battle in progress"
+        } else {
+            "Halted"
+        });
     } else if b.roster.is_empty() {
         view.status.set_text("Add robots, then press Battle");
     } else {
@@ -680,7 +693,11 @@ fn rebuild_roster(shared: &Shared) {
     let mut rows = Vec::new();
     let names: Vec<(String, u8)> = {
         let b = battle.borrow();
-        b.arena.robots.iter().map(|r| (r.name.clone(), r.team)).collect()
+        b.arena
+            .robots
+            .iter()
+            .map(|r| (r.name.clone(), r.team))
+            .collect()
     };
     for (i, (name, team)) in names.into_iter().enumerate() {
         let line = gtk::Box::new(gtk::Orientation::Vertical, 2);
