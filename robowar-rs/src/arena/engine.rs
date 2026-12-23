@@ -17,9 +17,10 @@
 
 use super::interrupts::Interrupt;
 use super::interrupts::Interrupts;
-use super::registers::{ARENA_MAX, Registers, RobotIo};
+use super::registers::{ARENA_MAX, HISTORY_SIZE, Registers, RobotIo};
 use super::rng::Rng;
 use super::robot::{Robot, RobotHardware};
+use super::scoring::{self, Killer, Outcome};
 use super::sensors::{self, Body, cosine, sine};
 use super::shots::{Shot, ShotKind, Shots, Victim};
 use super::vm::{Register, Vm, VmError, VmErrorKind};
@@ -62,6 +63,8 @@ pub enum DeathCause {
 pub struct Death {
     pub chronon: i32,
     pub cause: DeathCause,
+    /// Who the death is put down to, for kill points.
+    pub killer: Killer,
 }
 
 impl std::fmt::Display for Death {
@@ -117,8 +120,18 @@ pub struct RobotState {
     pub collision: Option<usize>,
     /// Whether the robot is touching a wall this chronon.
     pub wall: bool,
-    /// The last robot whose shot hit this one, for kill credit.
+    /// The last robot whose shot hit this one, for kill credit. Cleared at
+    /// death; a later hit (a blast reaching the graveyard) changes who the
+    /// death is put down to, as in VB.
     pub last_hitter: Option<usize>,
+    /// Total points over the battles fought (VB's `PR1`–`PR6`).
+    pub score: i32,
+    /// HISTORY 1–50, kept from battle to battle: 1–30 are written by the
+    /// game when a battle ends, 31–50 by the robot.
+    pub history: [i32; HISTORY_SIZE + 1],
+    /// HISTORY as it was when the last battle (not a repeat) started; a
+    /// repeat runs against this.
+    pub history_backup: [i32; HISTORY_SIZE + 1],
     /// Where the robot started, for Repeat Battle.
     pub start: (i32, i32),
 }
@@ -140,6 +153,9 @@ impl RobotState {
             collision: None,
             wall: false,
             last_hitter: None,
+            score: 0,
+            history: [0; HISTORY_SIZE + 1],
+            history_backup: [0; HISTORY_SIZE + 1],
             start: (0, 0),
         }
     }
@@ -199,9 +215,21 @@ impl RobotState {
 
     fn die(&mut self, chronon: i32, cause: DeathCause) {
         self.alive = false;
-        self.death = Some(Death { chronon, cause });
+        let killer = match cause {
+            DeathCause::Dead => Killer::NoCredit,
+            DeathCause::Buggy(_) => Killer::Buggy,
+            DeathCause::Overloaded => Killer::Overloaded,
+        };
+        self.death = Some(Death {
+            chronon,
+            cause,
+            killer,
+        });
     }
 }
+
+/// SIGNAL values: teams 1–3, channels 1–10.
+pub type Signals = [[i32; 10]; 3];
 
 /// The `RobotIo` a robot runs against: its own registers, plus the rest of
 /// the arena. While a robot runs, its registers are moved out of
@@ -211,6 +239,10 @@ struct ArenaIo<'a> {
     regs: &'a mut Registers,
     robots: &'a [RobotState],
     shots: &'a mut Shots,
+    /// The teams' SIGNAL channels.
+    signals: &'a mut Signals,
+    /// Teammates to queue a SIGNAL interrupt for once this robot's turn ends.
+    signalled: Vec<usize>,
     rng: &'a mut Rng,
     /// What ROBOTS' reads.
     robots_left: i32,
@@ -343,6 +375,32 @@ fn weapon_hardware(reg: Register, hw: &RobotHardware) -> Option<(u8, &'static st
 }
 
 impl ArenaIo<'_> {
+    /// This robot's team and channel as indexes into `signals`, or `None`
+    /// for a robot without a team.
+    fn signal_slot(&self) -> Option<(usize, usize)> {
+        let team = usize::from(self.me().team);
+        let channel = usize::try_from(self.regs.channel - 1).ok()?;
+        ((1..=3).contains(&team) && channel < 10).then(|| (team - 1, channel))
+    }
+
+    /// SIGNAL': sets the team's value on this robot's channel, and queues a
+    /// SIGNAL interrupt for each teammate watching that channel. Robots
+    /// without a team do nothing.
+    fn signal(&mut self, value: i32) {
+        let Some((team, channel)) = self.signal_slot() else {
+            return;
+        };
+        self.signals[team][channel] = value;
+        let me = self.me().team;
+        for (j, r) in self.robots.iter().enumerate() {
+            let watching = r.vm.interrupts.handler(Interrupt::Signal).is_some()
+                && r.vm.interrupts.param(Interrupt::Signal) == self.regs.channel;
+            if j != self.me && r.team == me && watching {
+                self.signalled.push(j);
+            }
+        }
+    }
+
     /// Storing to a weapon register (VB's `insFIRE`, `insMISSILE`, ...).
     /// Energy is paid even when Disallow Move and Shoot stops the shot.
     fn fire(&mut self, reg: Register, value: i32) -> Result<(), VmErrorKind> {
@@ -476,6 +534,7 @@ impl RobotIo for ArenaIo<'_> {
             Register::Robots => self.robots_left,
             Register::Teammates => self.teammates_of(self.me),
             Register::Random => self.rng.round_scaled(360),
+            Register::Signal => self.signal_slot().map_or(0, |(t, c)| self.signals[t][c]),
             _ => return self.regs.recall(reg),
         })
     }
@@ -492,6 +551,10 @@ impl RobotIo for ArenaIo<'_> {
             | Register::Mine
             | Register::Laser
             | Register::Drone => self.fire(reg, value),
+            Register::Signal => {
+                self.signal(value);
+                Ok(())
+            }
             _ => self.regs.store(reg, value),
         }
     }
@@ -534,6 +597,13 @@ pub struct Arena {
     /// Robots can move and shoot in the same chronon (the inverse of
     /// "Disallow Move and Shoot").
     pub move_and_shoot: bool,
+    /// Standard scoring (the default) or Mac 4.5.2 scoring.
+    pub standard_scoring: bool,
+    /// Whether this battle is a repeat (Repeat Battle), which scores
+    /// nothing.
+    pub replaying: bool,
+    /// The teams' SIGNAL channels.
+    pub signals: Signals,
     /// The seed of the current battle.
     pub seed: u32,
     rng: Rng,
@@ -562,6 +632,9 @@ impl Arena {
             chronon_limit: false,
             overloading: true,
             move_and_shoot: false,
+            standard_scoring: true,
+            replaying: false,
+            signals: [[0; 10]; 3],
             seed: 0,
             rng: Rng::new(0),
             highest_to_lowest: false,
@@ -587,6 +660,7 @@ impl Arena {
     pub fn start_with_seed(&mut self, seed: u32) {
         self.seed = seed;
         self.rng = Rng::new(seed);
+        self.replaying = false;
         let starts = self.place_robots();
         self.begin(starts);
     }
@@ -598,15 +672,31 @@ impl Arena {
         // Skip the placement draws, so RANDOM gives the same values.
         self.place_robots();
         self.highest_to_lowest = !self.highest_to_lowest;
+        self.replaying = true;
         self.begin(starts);
+    }
+
+    /// Clears every robot's score and HISTORY (VB's Reset History).
+    pub fn reset_history(&mut self) {
+        for r in &mut self.robots {
+            r.score = 0;
+            r.history = [0; HISTORY_SIZE + 1];
+            r.history_backup = r.history;
+        }
     }
 
     fn begin(&mut self, starts: Vec<(i32, i32)>) {
         for (id, (robot, start)) in self.robots.iter_mut().zip(starts).enumerate() {
             robot.reset(id, start);
             robot.registers.move_and_shoot_allowed = self.move_and_shoot;
+            // A repeat sees HISTORY as the original battle did.
+            if !self.replaying {
+                robot.history_backup = robot.history;
+            }
+            robot.registers.history = robot.history_backup;
         }
         self.chronon = 0;
+        self.signals = [[0; 10]; 3];
         self.shots.clear();
         self.running = true;
         self.winner = None;
@@ -696,7 +786,10 @@ impl Arena {
 
     /// Ends the battle now.
     pub fn finish(&mut self) {
-        self.running = false;
+        if self.running {
+            self.running = false;
+            self.score();
+        }
         let mut alive = self.robots.iter().enumerate().filter(|(_, r)| r.alive);
         self.winner = match (alive.next(), alive.next()) {
             (Some((i, _)), None) => Some(i),
@@ -823,10 +916,16 @@ impl Arena {
                 regs: &mut regs,
                 robots: &self.robots,
                 shots: &mut self.shots,
+                signals: &mut self.signals,
+                signalled: Vec::new(),
                 rng: &mut self.rng,
                 robots_left,
             };
             vm.run_chronon(speed, &mut io);
+            let signalled = std::mem::take(&mut io.signalled);
+            for j in signalled {
+                self.robots[j].vm.interrupts.queue(Interrupt::Signal);
+            }
             let robot = &mut self.robots[i];
             robot.vm = vm;
             robot.registers = regs;
@@ -839,6 +938,56 @@ impl Arena {
                 log::warn!("Robot crashed: {report}");
                 robot.die(chronon, DeathCause::Buggy(report));
             }
+        }
+    }
+
+    /// End-of-battle scoring (VB's `Peace`, `KillPoints` and
+    /// `RewardPoints`). A repeat keeps its HISTORY writes but scores nothing.
+    fn score(&mut self) {
+        let outcomes: Vec<Outcome> = self
+            .robots
+            .iter()
+            .map(|r| Outcome {
+                team: r.team,
+                death: r.death.as_ref().map(|d| {
+                    let killer = r.last_hitter.map_or(d.killer, Killer::Robot);
+                    (d.chronon, killer)
+                }),
+                overloaded: r
+                    .death
+                    .as_ref()
+                    .is_some_and(|d| d.cause == DeathCause::Overloaded),
+            })
+            .collect();
+        let lost = scoring::kills_taken_back(&outcomes, self.standard_scoring);
+        for (r, lost) in self.robots.iter_mut().zip(lost) {
+            r.registers.kills -= lost;
+            r.history[31..].copy_from_slice(&r.registers.history[31..]);
+        }
+        if self.replaying {
+            return;
+        }
+        let survival = scoring::survival(&outcomes);
+        let n = self.robots.len();
+        let all_alive = self.robots.iter().all(|r| r.alive);
+        for (i, r) in self.robots.iter_mut().enumerate() {
+            let h = &mut r.history;
+            let kills = r.registers.kills;
+            let points = survival.points[i];
+            h[1] += 1;
+            h[2] = kills;
+            h[3] += kills;
+            h[4] = points;
+            h[5] += points;
+            h[6] = i32::from(all_alive && n > 0);
+            if let Some(t) = &survival.teammates_alive {
+                h[7] = t[i];
+                h[8] += t[i];
+            }
+            h[9] = if r.alive { r.registers.damage } else { 0 };
+            h[10] = self.chronon;
+            h[11] += self.chronon;
+            r.score += points + kills;
         }
     }
 
@@ -878,10 +1027,14 @@ impl Arena {
             {
                 let team = robot.team;
                 if team == 0 || self.robots[killer].team != team {
+                    if let Some(d) = self.robots[i].death.as_mut() {
+                        d.killer = Killer::Robot(killer);
+                    }
                     self.robots[killer].registers.kills += 1;
                 }
             }
         }
+        self.robots[i].last_hitter = None;
         // Stops a dead robot showing up on DOPPLER.
         self.robots[i].registers.energy = -10;
 
@@ -909,7 +1062,15 @@ impl Arena {
         }
 
         if self.how_many_left <= 1 {
-            self.end_at = Some(self.chronon + END_DELAY);
+            // Mac 4.5.2 scoring ends a chronon sooner after a bug death and
+            // two sooner after an overload.
+            let early = match self.robots[i].death.as_ref().map(|d| &d.cause) {
+                _ if self.standard_scoring => 0,
+                Some(DeathCause::Buggy(_)) => 1,
+                Some(DeathCause::Overloaded) => 2,
+                _ => 0,
+            };
+            self.end_at = Some(self.chronon + END_DELAY - early);
             self.how_many_left = LAST_ONE_STANDING;
         }
     }
@@ -1728,5 +1889,119 @@ mod tests {
         arena.step();
         let r = regs(&arena, 0);
         assert_eq!((r.turret_x, r.turret_y), (155, 140));
+    }
+
+    // ---- SIGNAL and scoring ----
+
+    const SETINT: i16 = 20156;
+    const SETPARAM: i16 = 20157;
+    const INTON: i16 = 20153;
+
+    #[test]
+    fn signal_is_shared_by_a_team_on_a_channel() {
+        let mut send = store_op(Register::Signal, 42).to_vec();
+        send.extend([SYNC, 3, JUMP]);
+        let read = [SYNC, reg(Register::Signal), RECALL, SYNC, 4, JUMP];
+        let mut arena = arena(&[robot(&send, 10), robot(&read, 10), robot(&read, 10)]);
+        arena.robots[0].team = 1;
+        arena.robots[1].team = 1;
+        arena.robots[2].team = 2;
+        arena.step();
+        arena.step();
+        assert_eq!(arena.robots[1].vm.stack, vec![42]);
+        assert_eq!(arena.robots[2].vm.stack, vec![0]);
+        assert_eq!(arena.signals[0][0], 42);
+    }
+
+    #[test]
+    fn robots_without_a_team_cannot_signal() {
+        let mut send = store_op(Register::Signal, 42).to_vec();
+        send.extend(read(Register::Signal));
+        let mut arena = sensing(&send, &[(50, 50)], (150, 150));
+        arena.step();
+        assert_eq!(arena.robots[0].vm.stack, vec![0]);
+        assert_eq!(arena.signals, [[0; 10]; 3]);
+    }
+
+    #[test]
+    fn signal_interrupts_teammates_watching_the_channel() {
+        // 0: 10 SIGNAL' SETINT  3: 1 SIGNAL' SETPARAM  6: INTON  7: SYNC 7 JUMP
+        // 10: 99 SYNC 11 JUMP
+        let s = reg(Register::Signal);
+        let listen = [
+            10, s, SETINT, 1, s, SETPARAM, INTON, SYNC, 7, JUMP, 99, SYNC, 11, JUMP,
+        ];
+        let mut send = vec![SYNC];
+        send.extend(store_op(Register::Signal, 5));
+        send.extend([SYNC, 4, JUMP]);
+        let mut arena = arena(&[robot(&send, 10), robot(&listen, 10)]);
+        arena.robots[0].team = 1;
+        arena.robots[1].team = 1;
+        for _ in 0..3 {
+            arena.step();
+        }
+        assert_eq!(arena.robots[1].vm.stack.last(), Some(&99));
+    }
+
+    #[test]
+    fn a_duel_win_scores_survival_plus_kills() {
+        let mut arena = sensing(&store_op(Register::Fire, 50), &[(150, 150)], (100, 150));
+        arena.robots[0].registers.bullet_mode = 1;
+        arena.robots[1].registers.damage = 10;
+        while arena.running {
+            arena.step();
+        }
+        let (a, b) = (&arena.robots[0], &arena.robots[1]);
+        assert_eq!((a.score, b.score), (2, 0));
+        // Battles, kills, total kills, survival points, total, all survived,
+        // damage left.
+        assert_eq!(&a.history[1..=6], &[1, 1, 1, 1, 1, 0]);
+        assert_eq!(a.history[9], 100);
+        assert_eq!(b.history[9], 0);
+        assert_eq!(a.history[10], arena.chronon);
+        // Robot 1 died in chronon 3; the battle ran 20 more.
+        assert_eq!(arena.chronon, 3 + END_DELAY);
+    }
+
+    #[test]
+    fn history_carries_over_and_repeats_score_nothing() {
+        let h = reg(Register::History);
+        let code = [31, h, SETPARAM, 7, h, STORE, SYNC, 6, JUMP];
+        let mut arena = arena(&[robot(&code, 10), robot(&IDLE, 5)]);
+        arena.step();
+        arena.finish();
+        assert_eq!(arena.robots[0].score, 1);
+        assert_eq!(arena.robots[0].history[31], 7);
+        assert_eq!(arena.robots[0].history[6], 1);
+
+        // A repeat sees HISTORY as the first battle did, and scores nothing.
+        arena.repeat();
+        assert_eq!(arena.robots[0].registers.history[31], 0);
+        assert_eq!(arena.robots[0].registers.history[1], 0);
+        arena.finish();
+        assert_eq!(arena.robots[0].score, 1);
+        assert_eq!(arena.robots[0].history[1], 1);
+
+        // The next new battle sees the updated HISTORY. Like VB's
+        // `resetcustom`, the repeat put 31–50 back to their start values, and
+        // this robot never ran in it to write 7 again.
+        arena.start_with_seed(2);
+        assert_eq!(arena.robots[0].registers.history[1], 1);
+        assert_eq!(arena.robots[0].registers.history[31], 0);
+        arena.finish();
+        assert_eq!(arena.robots[0].score, 2);
+        arena.reset_history();
+        assert_eq!((arena.robots[0].score, arena.robots[0].history[1]), (0, 0));
+    }
+
+    #[test]
+    fn mac_scoring_ends_sooner_after_a_bug_death() {
+        for (standard, end) in [(true, 20), (false, 19)] {
+            let mut arena = arena(&[robot(&IDLE, 5), robot(&[], 5)]);
+            arena.standard_scoring = standard;
+            arena.step();
+            assert!(arena.robots[1].bug().is_some());
+            assert_eq!(arena.end_at, Some(end));
+        }
     }
 }

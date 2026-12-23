@@ -17,6 +17,8 @@ pub mod sensors;
 
 pub mod shots;
 
+pub mod scoring;
+
 pub mod engine;
 
 pub mod renderer;

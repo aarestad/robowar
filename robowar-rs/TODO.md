@@ -15,7 +15,7 @@ The crate is mostly a **GTK4 UI shell**. It doesn't yet have a working game engi
 | `.cfg` → JSON preference converter (`config/mod.rs`, `convert-cfg` CLI) | Exists; byte offsets not verified against `MainWindow.frm` |
 | `.rwr` robot loading (`arena/robot.rs`) | Hardware bytes 0–17 are read correctly; the rest is **broken** (see P0) |
 | RoboTalk VM (`arena/vm.rs`) | Has about a dozen correct primitives; **most opcodes map to the wrong instructions** (see P0) |
-| Battle engine (`arena/engine.rs`) | RoboWar 5's chronon loop, sensors and weapons; SIGNAL and scoring still to do |
+| Battle engine (`arena/engine.rs`) | RoboWar 5's chronon loop, sensors, weapons, SIGNAL and scoring; not yet wired to the UI's preferences |
 | Arena rendering | `renderer.rs` holds only constants; the main window shows a "Render support coming soon" label |
 | Drafting Board | Text box only; there is no compiler (numeric tokens are kept and everything else is dropped) |
 | Hardware Store | Spin buttons with an invented point formula; results are thrown away |
@@ -80,11 +80,11 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [x] Status that needs the arena: `RANDOM` (`Round(360 * Rnd)`, so 0–360), `ROBOTS`, `TEAMMATES`
 - [x] Weapons written through registers: `FIRE`, `BULLET`, `MISSILE`, `NUKE`, `HELLBORE`, `STUNNER`, `MINE`, `LASER`, `DRONE`, `MEGANUKE`. Firing sets `Registers::fired`; after MOVEX/MOVEY (without Move and Shoot) the energy is still paid but nothing is fired
 - [x] Team: `CHANNEL` (1–10, otherwise `BuggyChannel`)
-- [ ] Team: `SIGNAL` (per team, per channel; storing queues teammates' SIGNAL interrupts)
+- [x] Team: `SIGNAL` (per team, per channel, cleared each battle; robots without a team read 0 and can't send; storing queues SIGNAL for teammates whose SIGNAL parameter is the sender's channel)
 - [x] `PROBE` plus its probe selector (DAMAGE, ENERGY, SHIELD, ID, TEAMMATES, AIM, LOOK, SCAN); no probe hardware is `BuggyProbes`
 - [x] `HISTORY` read/write through `history_param` (31–50 user-writable, out-of-range index crashes like VB)
 - [x] `HISTORY`: the selector set by SETPARAM
-- [ ] `HISTORY`: reading the backup record during Repeat Battle
+- [x] `HISTORY` kept across battles (1–30 written by scoring: battles, kills, points, survivors, teammates, damage left, chronons); a repeat runs against HISTORY as the original battle started, keeps its 31–50 writes and scores nothing
 - [x] `TOP`/`BOT`/`LEFT`/`RIGHT` (interrupt-only: neither STORE nor RECALL accepts them)
 
 ### Interrupts (§6)
@@ -97,7 +97,7 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [x] A handler of −1 disables the interrupt and pulls it from the queue — only if it is next to run, as in VB
 - [x] Engine side: `in_wall` and `in_collision`; ROBOTS and TEAMMATES queued when robots die; stunned robots and robots with energy below 1 skip interrupts and instructions
 - [x] Engine side: `radar_distance` and `range_distance` (VB's interrupt variant of RANGE, which also sees distance 0)
-- [ ] Engine side: SIGNAL queued when a teammate stores SIGNAL on the watched channel
+- [x] Engine side: SIGNAL queued when a teammate stores SIGNAL on the watched channel
 
 ## P2: Battle engine (§1, §5)
 
@@ -114,7 +114,8 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [x] Using a weapon without the matching hardware is an error ("Missiles not enabled.", ...; NUKE and MEGANUKE both need TacNukes)
 - [ ] Shields absorb damage before it reaches the damage rating
 - [x] Kill credit at death (`last_hitter`, not for wall/collision deaths, suicides or teammates); shots must set `last_hitter`
-- [ ] Scoring at the end of the battle (`KillPoints`, `RewardPoints`; Standard and Mac 4.5.2 scoring)
+- [x] Scoring at the end of the battle (`arena/scoring.rs`): survival points for duels, free-for-alls, group rounds (3-2-1 with VB's tie handling) and teams (10 for a surviving leader in six-robot teams; an overload costs the team, and as in VB the next team too), plus kills, less kills taken back by Standard or Mac 4.5.2 rules. Mac scoring also ends the battle 1–2 chronons sooner after a bug or overload death. Totals in `RobotState::score`; `Arena::reset_history` clears them
+- [ ] Wire the preferences (scoring system, overloading, Move and Shoot, chronon limit) into `Arena` from the UI
 - [x] Death statuses: Dead, Buggy and Overloaded, each with a time
 - [x] Battle end: 20 chronons after the last robot or team is left standing (VB's HowManyLeft rules, including the one-robot case); optional 1500-chronon limit
 - [x] Deterministic RNG with a seed: VB6's own `Rnd` LCG (`arena/rng.rs`); `Arena::repeat` replays the same placement and RANDOM values
