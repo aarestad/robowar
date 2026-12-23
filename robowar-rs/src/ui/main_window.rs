@@ -148,6 +148,8 @@ impl Speed {
 struct Battle {
     arena: Arena,
     roster: Vec<Robot>,
+    /// The roster index of the selected robot, which Edit Code opens.
+    selected: Option<usize>,
     prefs: Preferences,
     speed: Speed,
     /// Whether the timer is running the battle (Battle pressed, not Halt).
@@ -212,9 +214,10 @@ struct View {
     rate: gtk::Label,
     status: gtk::Label,
     battle_btn: gtk::Button,
-    roster_box: gtk::Box,
+    roster_box: gtk::ListBox,
     rows: RefCell<Vec<Row>>,
     add_box: gtk::Box,
+    edit_btn: gtk::Button,
 }
 
 struct Row {
@@ -239,6 +242,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     let battle = Rc::new(RefCell::new(Battle {
         arena: Arena::new(),
         roster: Vec::new(),
+        selected: None,
         speed: Speed::from_preference(prefs.battle_speed),
         prefs,
         playing: false,
@@ -329,7 +333,10 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     robots_label.set_markup("<b>Robots</b>");
     robots_label.set_halign(gtk::Align::Start);
     sidebar.append(&robots_label);
-    let roster_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    // Click a robot to select it for Edit Code.
+    let roster_box = gtk::ListBox::new();
+    roster_box.set_selection_mode(gtk::SelectionMode::Single);
+    roster_box.add_css_class("boxed-list");
     sidebar.append(&roster_box);
 
     // Adding a robot: the bundled robots, for now.
@@ -370,10 +377,19 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         rate,
         status,
         battle_btn: battle_btn.clone(),
-        roster_box,
+        roster_box: roster_box.clone(),
         rows: RefCell::new(Vec::new()),
         add_box,
+        edit_btn: edit_btn.clone(),
     });
+
+    {
+        let shared: Shared = (battle.clone(), view.clone());
+        roster_box.connect_row_selected(move |_, row| {
+            shared.0.borrow_mut().selected = row.map(|r| r.index() as usize);
+            refresh(&shared);
+        });
+    }
     let shared: Shared = (battle.clone(), view.clone());
 
     {
@@ -482,6 +498,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
                     return;
                 }
                 b.roster.push(robot.clone());
+                b.selected = Some(b.roster.len() - 1);
                 b.rebuild_arena();
             }
             rebuild_roster(&shared);
@@ -496,10 +513,36 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     hardware_btn.connect_clicked(move |_| {
         create_hardware_window(&app_clone2, Robot::default(), 9).show();
     });
-    let app_clone3 = app.clone();
-    edit_btn.connect_clicked(move |_| {
-        create_drafting_board(&app_clone3, Robot::default()).show();
-    });
+    {
+        let shared = shared.clone();
+        let window = window.downgrade();
+        edit_btn.connect_clicked(move |_| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let (i, robot) = {
+                let b = shared.0.borrow();
+                match b.selected.and_then(|i| Some((i, b.roster.get(i)?.clone()))) {
+                    Some(found) => found,
+                    None => return,
+                }
+            };
+            // The board is modal, so the roster can't change under it and
+            // `i` still names this robot when a compile comes back.
+            let on_compile_shared = shared.clone();
+            create_drafting_board(&window, robot, move |compiled| {
+                {
+                    let mut b = on_compile_shared.0.borrow_mut();
+                    if let Some(slot) = b.roster.get_mut(i) {
+                        *slot = compiled.clone();
+                        b.rebuild_arena();
+                    }
+                }
+                refresh(&on_compile_shared);
+            })
+            .show();
+        });
+    }
     about_btn.connect_clicked(move |_| {
         create_about_window().show();
     });
@@ -599,6 +642,7 @@ fn refresh(shared: &Shared) {
     view.battle_btn.set_label(if b.playing { "Halt" } else { "Battle" });
     let idle = !a.running;
     view.add_box.set_sensitive(idle && b.roster.len() < MAX_ROBOTS);
+    view.edit_btn.set_sensitive(idle && b.selected.is_some());
     for (row, robot) in view.rows.borrow().iter().zip(&a.robots) {
         let r = &robot.registers;
         row.status.set_text(&match &robot.death {
@@ -628,8 +672,10 @@ fn refresh(shared: &Shared) {
 /// Rebuilds the robot lines after the roster changes.
 fn rebuild_roster(shared: &Shared) {
     let (battle, view) = shared;
-    while let Some(child) = view.roster_box.first_child() {
-        view.roster_box.remove(&child);
+    // Removing rows clears the list's selection, so note it first.
+    let selected = battle.borrow().selected;
+    while let Some(row) = view.roster_box.row_at_index(0) {
+        view.roster_box.remove(&row);
     }
     let mut rows = Vec::new();
     let names: Vec<(String, u8)> = {
@@ -675,6 +721,11 @@ fn rebuild_roster(shared: &Shared) {
                     let mut b = shared.0.borrow_mut();
                     if i < b.roster.len() {
                         b.roster.remove(i);
+                        b.selected = match b.selected {
+                            Some(s) if s == i => None,
+                            Some(s) if s > i => Some(s - 1),
+                            s => s,
+                        };
                         // Keep the other robots' teams.
                         b.arena.robots.remove(i);
                         b.rebuild_arena();
@@ -691,5 +742,7 @@ fn rebuild_roster(shared: &Shared) {
         });
     }
     *view.rows.borrow_mut() = rows;
+    let row = selected.and_then(|i| view.roster_box.row_at_index(i as i32));
+    view.roster_box.select_row(row.as_ref());
     refresh(shared);
 }

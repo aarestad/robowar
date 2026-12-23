@@ -16,7 +16,7 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 | Battle engine (`arena/engine.rs`, `sensors.rs`, `shots.rs`, `scoring.rs`, `rng.rs`) | Done (P2), with preferences applied |
 | RoboTalk compiler and decompiler (`arena/compiler.rs`) | Done (P3); sample robots compile to the code VB stored |
 | Arena UI (`ui/arena_view.rs`, main window) | Battles run and are drawn; roster, icons, sound and debug items remain (P4) |
-| Drafting Board | Compiles, selects the bad token, counts instructions; but the main window opens it on `Robot::default()` and the compiled code is thrown away (P5) |
+| Drafting Board | Opens the selected robot (modal, as in VB), compiles into the roster, selects the bad token, counts instructions; doesn't save to `.rwr` yet, and editing features remain (P5) |
 | Hardware Store | Spin buttons with an invented point formula; results are thrown away (P5) |
 | Debugger, Tournament, Test Tourney, History, Icon, Results, file dialogs | Mock windows that **nothing opens**; none have working logic (P6, P7) |
 | Recording Studio | Doesn't exist (P5) |
@@ -155,7 +155,8 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 ### Drafting Board (§10)
 - [x] Compile the buffer into the robot (P3), with the code length shown and the bad token selected on an error
 - [x] Count Instructions for the selection
-- [ ] Open the **selected** robot (the main window passes `Robot::default()`) and keep the compiled code and source in the roster; save to `.rwr`
+- [x] Open the **selected** robot (click it in the roster), modal over the main window; a successful compile replaces the robot in the roster and rebuilds the arena
+- [ ] Save the compiled robot to its `.rwr` file, as VB does on compile (needs roster robots to remember their path; see P4 Load/Save As)
 - [ ] Undo, Cut, Copy, Paste, Select All, Find, Find Next, Find Instruction (Replace would improve on VB)
 - [ ] Syntax colouring, font settings, auto-compile, print with line numbers
 - [ ] Macros menu (load from `resources/macros/`) and Beginners menu

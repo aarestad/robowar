@@ -7,8 +7,19 @@ use gtk4 as gtk;
 use crate::arena::compiler::{self, listing};
 use crate::arena::robot::Robot;
 
-pub fn create_drafting_board(_app: &gtk::Application, robot: Robot) -> gtk::Window {
+/// Opens the Drafting Board on `robot`, modal over `parent` as in VB.
+/// `on_compile` gets the robot after each successful compile, with its new
+/// code and source.
+pub fn create_drafting_board(
+    parent: &impl IsA<gtk::Window>,
+    robot: Robot,
+    on_compile: impl Fn(&Robot) + 'static,
+) -> gtk::Window {
+    let on_compile = Rc::new(on_compile);
     let window = gtk::Window::new();
+    window.set_transient_for(Some(parent));
+    window.set_modal(true);
+    window.set_destroy_with_parent(true);
     window.set_title(Some(&format!("RoboWar 5 - Drafting Board: {}", robot.name)));
     window.set_default_size(800, 600);
 
@@ -161,20 +172,28 @@ pub fn create_drafting_board(_app: &gtk::Application, robot: Robot) -> gtk::Wind
     let robot_clone = robot_rc.clone();
     let compile_status = status_label.clone();
     let buffer_clone = buffer.clone();
+    let on_compile_clone = on_compile.clone();
     compile_btn.connect_clicked(move |_| {
-        let message = match compile_into(&buffer_clone, &mut robot_clone.borrow_mut()) {
-            Ok(m) | Err(m) => m,
-        };
+        let result = compile_into(&buffer_clone, &mut robot_clone.borrow_mut());
+        if result.is_ok() {
+            on_compile_clone(&robot_clone.borrow());
+        }
+        let (Ok(message) | Err(message)) = result;
         compile_status.set_text(&message);
     });
 
     let robot_clone2 = robot_rc.clone();
     let buffer_clone2 = buffer.clone();
     let window_clone = window.clone();
+    let close_status = status_label.clone();
     compile_close_btn.connect_clicked(move |_| {
         // Stay open on a compile error, with the bad token selected.
-        if compile_into(&buffer_clone2, &mut robot_clone2.borrow_mut()).is_ok() {
-            window_clone.close();
+        match compile_into(&buffer_clone2, &mut robot_clone2.borrow_mut()) {
+            Ok(_) => {
+                on_compile(&robot_clone2.borrow());
+                window_clone.close();
+            }
+            Err(message) => close_status.set_text(&message),
         }
     });
 
