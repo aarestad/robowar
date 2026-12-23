@@ -11,6 +11,8 @@ pub mod registers;
 
 pub mod interrupts;
 
+pub mod rng;
+
 pub mod engine;
 
 pub mod renderer;

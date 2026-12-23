@@ -48,8 +48,8 @@ impl DebuggerState {
         arena.running = true;
         arena.winner = None;
 
-        for (i, robot) in robots.iter().enumerate() {
-            arena.add_robot(robot, i);
+        for robot in robots {
+            arena.add_robot(robot);
         }
     }
 }

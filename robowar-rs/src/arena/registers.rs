@@ -148,6 +148,8 @@ impl Registers {
             energy: i32::from(hardware.energy),
             max_energy: i32::from(hardware.energy),
             damage: i32::from(hardware.damage),
+            // RoboWar 5 starts every turret pointing right.
+            aim: 90,
             id,
             ..Self::default()
         }
@@ -300,7 +302,7 @@ mod tests {
         };
         let r = Registers::for_robot(&hardware, 3);
         assert_eq!((r.energy, r.max_energy, r.damage, r.id), (150, 150, 100, 3));
-        assert_eq!((r.channel, r.history_param, r.shield), (1, 1, 0));
+        assert_eq!((r.channel, r.history_param, r.shield, r.aim), (1, 1, 0, 90));
     }
 
     #[test]

@@ -74,9 +74,10 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [x] A–Z user variables
 - [x] Movement: `SPEEDX`/`SPEEDY` (±20, 2 energy per unit of change), `MOVEX`/`MOVEY` (2 energy per pixel, clamped to the arena; no move after firing unless Move and Shoot is allowed), `X`, `Y`
 - [x] Turret: `AIM`, `LOOK`, `SCAN` (wrapped into 0–359 with VB's quirk that −360 gives 360). The RANGE/RADAR interrupts they trigger mid-chronon are under Interrupts
-- [ ] Sensors (need the arena): `RANGE`, `RADAR` (40° cone), `DOPPLER`, `WALL`, `COLLISION`, `FRIEND`, `NEAREST`
+- [x] Sensors: `WALL`, `COLLISION`, `FRIEND`
+- [ ] Sensors: `RANGE`, `RADAR` (40° cone), `DOPPLER`, `NEAREST`
 - [x] Status kept by the robot: `ENERGY`, `DAMAGE`, `SHIELD` (1 energy per point, refunded when lowered up to max energy, cap 150, negative ignored), `CHRONON`, `ID`, `KILLS`
-- [ ] Status that needs the arena: `RANDOM` (VB gives `Round(360 * Rnd)`, so 0–360, recorded for Repeat Battle), `ROBOTS`, `TEAMMATES`
+- [x] Status that needs the arena: `RANDOM` (`Round(360 * Rnd)`, so 0–360), `ROBOTS`, `TEAMMATES`
 - [ ] Weapons written through registers: `FIRE`, `BULLET`, `MISSILE`, `NUKE`, `HELLBORE`, `STUNNER`, `MINE`, `LASER`, `DRONE`, `MEGANUKE` (see P2). Firing must set `Registers::fired`
 - [x] Team: `CHANNEL` (1–10, otherwise `BuggyChannel`)
 - [ ] Team: `SIGNAL` (per team, per channel; storing queues teammates' SIGNAL interrupts)
@@ -94,26 +95,28 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [x] RANGE and RADAR also fire mid-chronon after a STORE to AIM (both), SCAN (RADAR) or LOOK (RANGE)
 - [x] Edge triggers: TOP/BOTTOM/LEFT/RIGHT on crossing the line during the last move; SHIELD on dropping below the threshold (not if already below when installed); WALL and COLLISION on entry; DAMAGE on each new hit below the threshold. CHRONON fires every chronon once its parameter is reached, while interrupts are on
 - [x] A handler of −1 disables the interrupt and pulls it from the queue — only if it is next to run, as in VB
-- [ ] Engine side (P2): implement `RobotIo::in_wall`, `in_collision`, `radar_distance` and `range_distance`; queue ROBOTS and TEAMMATES when robots die and SIGNAL when a teammate stores SIGNAL on the watched channel (`Interrupts::queue`); skip interrupts and instructions for stunned robots and robots with energy below 1
+- [x] Engine side: `in_wall` and `in_collision`; ROBOTS and TEAMMATES queued when robots die; stunned robots and robots with energy below 1 skip interrupts and instructions
+- [ ] Engine side: `radar_distance` and `range_distance` (with the sensors), and SIGNAL queued when a teammate stores SIGNAL on the watched channel
 
 ## P2: Battle engine (§1, §5)
 
-- [ ] Robot state: position, speed, aim, look, scan, energy, damage, shield, stasis, team, kills, alive/death cause. Replace the four-way `Direction` enum with a 0–359 aim angle. Fold `RobotState`'s own x/y/energy/damage/shield into `Registers`, which RoboTalk already uses
-- [ ] Random start placement (`MasterPlace2..6`), up to **6** robots (the main window currently caps at 4)
-- [ ] Each chronon: run interrupts, run VM budgets, apply movement, update projectiles, resolve hits and collisions, apply regeneration and decay, check for the end of the battle
-- [ ] Energy regenerates +2 per chronon up to max; negative energy freezes the robot; optional death below −200 (overloading)
-- [ ] Shield decay: ½ per chronon at or below max shield, 2 per chronon above it; cap 150
-- [ ] Wall contact damage; robot-to-robot collisions do 1 damage per chronon to both (no kill credit)
+- [x] Robot state: position, speed, aim (starts at 90), look, scan, energy, damage, shield, stasis, team, kills, alive/death cause, all in `Registers` plus `RobotState` (the `Direction` enum and placeholder shot code are gone)
+- [x] Random start placement (`PlaceRobot`/`MasterPlace2..6`: 15–285 per axis, more than 40 apart), any number of robots in the engine (the main window still caps at 4; see P4)
+- [x] Each chronon, in VB's order: upkeep per robot (shield decay, regeneration, movement, collisions, walls), interrupts and VM budgets (alternating 1..N / N..1 between battles), stun countdown, deaths, end of battle. Projectiles slot in after the stun countdown (see Weapons)
+- [x] Energy regenerates +2 per chronon up to max; negative energy freezes the robot; optional death below −200 (overloading)
+- [x] Shield decay: ½ per chronon at or below max shield, 2 per chronon above it; cap 150
+- [x] Wall contact damage (x or y outside 10–290: 5 points, shield first, pushed back inside); robot-to-robot collisions (distance² ≤ 400) do 1 point to both once per chronon and undo the move (no kill credit)
 - [ ] No firing in a chronon that used MOVEX/MOVEY (toggleable)
 - [ ] Weapon energy is capped at max energy
 - [ ] Weapons: bullets (speed 12; rubber ½×, normal 1×, explosive with a 36 px blast), missiles (speed 5, 2×), TacNukes (radius 50 over 10 chronons, 2×), hellbores (speed = energy, 4–20, zero the target's shields), stunners (speed 14, 1 chronon of stasis per 4 energy), mines (arm after a delay, 2×(energy−5)). Check the exact constants against `Combat()`
 - [ ] VB-only weapons: lasers (`ShotPower = energy \ 5`, hits the ranged robot instantly), drones (track a target, live 100 chronons), MegaNuke
 - [ ] Using a weapon without the matching hardware is an error (`BuggyMissiles` etc.)
 - [ ] Shields absorb damage before it reaches the damage rating
-- [ ] Kill credit and scoring (`KillPoints`, `RewardPoints`; Standard and Mac 4.5.2 scoring)
-- [ ] Death statuses: Dead, Buggy and Overloaded, each with a time
-- [ ] Battle end: last robot or team standing; optional 1500-chronon limit (currently hard-coded at 10000)
-- [ ] Deterministic RNG with a seed (needed for Repeat Battle and for tests)
+- [x] Kill credit at death (`last_hitter`, not for wall/collision deaths, suicides or teammates); shots must set `last_hitter`
+- [ ] Scoring at the end of the battle (`KillPoints`, `RewardPoints`; Standard and Mac 4.5.2 scoring)
+- [x] Death statuses: Dead, Buggy and Overloaded, each with a time
+- [x] Battle end: 20 chronons after the last robot or team is left standing (VB's HowManyLeft rules, including the one-robot case); optional 1500-chronon limit
+- [x] Deterministic RNG with a seed: VB6's own `Rnd` LCG (`arena/rng.rs`); `Arena::repeat` replays the same placement and RANDOM values
 - [ ] Debugged robot executes last each chronon (matches the VB behaviour)
 
 ## P3: RoboTalk compiler (§2, §10)
@@ -196,6 +199,9 @@ What already matches the VB reference (only worth keeping as building blocks):
 - [ ] Passwords: VB never implemented them; decide whether to drop them
 
 ## Testing (do alongside P0–P2)
+
+Use the RoboWar 5 Theory page (<https://robowar.sourceforge.net/RoboWar5/Theory/theory.html>) as the source for test robots, and for improving them later.
+
 
 - [ ] VM unit tests for every operator, using the examples in Appendix E (for example `1 2 3 4 5 2 ROLL` → `1 2 5 3 4`, `-5 0 ARCTAN` → 270, `30 100 SIN` → 50, `-69 360 MOD` → −69)
 - [ ] Loader test: load every file in `resources/robots/`, check that each instruction stream ends in `END`, and check that every opcode decodes

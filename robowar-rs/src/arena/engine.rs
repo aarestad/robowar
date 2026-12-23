@@ -1,76 +1,76 @@
+//! The battle engine: one chronon at a time, following `Combat()` in RoboWar 5
+//! (`original source/MainWindow.frm`).
+//!
+//! Each chronon runs in this order:
+//!
+//! 1. Upkeep, robot by robot (1 to N): shield decay, energy regeneration and
+//!    movement (all skipped while stunned), then robot-to-robot collisions
+//!    and wall contact.
+//! 2. Each live robot that is not stunned and has at least 1 energy runs its
+//!    interrupts and up to its processor speed in instructions. The order
+//!    alternates between 1..N and N..1 from one battle to the next.
+//! 3. Stun counters tick down. (Shots will move and hit here.)
+//! 4. Robots with no damage left die; deaths queue ROBOTS and TEAMMATES
+//!    interrupts, and once one robot or team is left the battle runs for 20
+//!    more chronons.
+
+use super::interrupts::Interrupt;
 use super::interrupts::Interrupts;
-use super::registers::Registers;
+use super::registers::{ARENA_MAX, Registers, RobotIo};
+use super::rng::Rng;
 use super::robot::{Robot, RobotHardware};
-use super::vm::{Vm, VmError};
-use std::collections::VecDeque;
+use super::vm::{Register, Vm, VmError, VmErrorKind};
 
-const ARENA_SIZE: i32 = 300;
+/// Robots within this squared distance of each other are colliding.
+const COLLISION_DISTANCE_SQ: i32 = 400;
+/// Robots are placed at least this far apart (more than 40 pixels).
+const MIN_START_DISTANCE: i32 = 40;
+/// A robot is touching a wall when x or y is below this or above
+/// `ARENA_MAX - WALL_MARGIN`.
+const WALL_MARGIN: i32 = 10;
+/// Wall contact costs this much shield, then damage.
+const WALL_DAMAGE: i32 = 5;
+/// Energy regenerated per chronon.
+const ENERGY_REGEN: i32 = 2;
+/// Below this energy a robot overloads and dies (unless the preference
+/// allows it).
+const OVERLOAD_ENERGY: i32 = -200;
+/// Chronons a battle goes on after the last robot or team is left standing.
+const END_DELAY: i32 = 20;
+/// The optional chronon limit.
+pub const CHRONON_LIMIT: i32 = 1500;
+/// Where dead robots are moved to, off the arena.
+const GRAVEYARD: (i32, i32) = (-50, 150);
+/// VB's value for "one robot left" in its HowManyLeft counter.
+const LAST_ONE_STANDING: i32 = 255;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Direction {
-    Up = 0,
-    Right = 1,
-    Down = 2,
-    Left = 3,
+/// How a robot died.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeathCause {
+    /// Ran out of damage points.
+    Dead,
+    /// Crashed with a runtime error.
+    Buggy(BugReport),
+    /// Went below -200 energy.
+    Overloaded,
 }
 
-impl Direction {
-    pub fn to_radians(&self) -> f64 {
-        match self {
-            Direction::Up => 0.0,
-            Direction::Right => std::f64::consts::FRAC_PI_2,
-            Direction::Down => std::f64::consts::PI,
-            Direction::Left => 3.0 * std::f64::consts::FRAC_PI_2,
-        }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Death {
+    pub chronon: i32,
+    pub cause: DeathCause,
+}
+
+impl std::fmt::Display for Death {
+    /// The status RoboWar 5 shows under a dead robot.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self.cause {
+            DeathCause::Dead => "Dead",
+            DeathCause::Buggy(_) => "Buggy",
+            DeathCause::Overloaded => "Overloaded",
+        };
+        write!(f, "{what} - Time: {}", self.chronon)
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Weapon {
-    None,
-    Bullet,
-    Missile,
-    Hellbore,
-    Laser,
-    Mine,
-    TacNuke,
-    Stunner,
-    Drone,
-    MegaNuke,
-}
-
-#[derive(Debug, Clone)]
-pub struct Shot {
-    pub x: f64,
-    pub y: f64,
-    pub vx: f64,
-    pub vy: f64,
-    pub weapon: Weapon,
-    pub owner: usize,
-    pub damage: i32,
-    pub lifetime: i32,
-}
-
-#[derive(Debug, Clone)]
-pub struct RobotState {
-    pub x: f64,
-    pub y: f64,
-    pub direction: Direction,
-    pub energy: i32,
-    pub damage: i32,
-    pub shield: i32,
-    pub alive: bool,
-    /// Instructions the robot may execute per chronon (its Hardware Store
-    /// processor speed: 5, 10, 15, 30 or 50).
-    pub processor_speed: u32,
-    pub vm: Vm,
-    /// The robot's registers, as RoboTalk sees them. (The engine's own
-    /// fields above still duplicate some of this; P2 folds them together.)
-    pub registers: Registers,
-    /// The robot's Hardware Store choices, to reset its registers with.
-    pub hardware: RobotHardware,
-    /// Set when the robot crashed ("buggy" in RoboWar 5).
-    pub bug: Option<BugReport>,
 }
 
 /// A robot's crash: what went wrong, and when. RoboWar 5 shows this in its
@@ -93,144 +93,300 @@ impl std::fmt::Display for BugReport {
     }
 }
 
-impl RobotState {
-    pub fn new(robot: &Robot, start_x: f64, start_y: f64, direction: Direction) -> Self {
-        Self {
-            x: start_x,
-            y: start_y,
-            direction,
-            energy: robot.hardware.energy as i32,
-            damage: 0,
-            shield: 0,
-            alive: true,
-            processor_speed: u32::from(robot.hardware.processor),
-            vm: Vm::new(),
-            registers: Registers::for_robot(&robot.hardware, 0),
-            hardware: robot.hardware.clone(),
-            bug: None,
-        }
-    }
+#[derive(Debug, Clone)]
+pub struct RobotState {
+    pub name: String,
+    /// The robot's Hardware Store choices.
+    pub hardware: RobotHardware,
+    /// Team 1–3, or 0 for none.
+    pub team: u8,
+    /// Instructions the robot may execute per chronon (its Hardware Store
+    /// processor speed: 5, 10, 15, 30 or 50).
+    pub processor_speed: u32,
+    pub vm: Vm,
+    /// Position, speed, energy, shield, damage and the other registers.
+    pub registers: Registers,
+    pub alive: bool,
+    pub death: Option<Death>,
+    /// Chronons of stasis left (from stunners).
+    pub stunned: i32,
+    /// The robot this one collided with this chronon.
+    pub collision: Option<usize>,
+    /// Whether the robot is touching a wall this chronon.
+    pub wall: bool,
+    /// The last robot whose shot hit this one, for kill credit.
+    pub last_hitter: Option<usize>,
+    /// Where the robot started, for Repeat Battle.
+    pub start: (i32, i32),
 }
 
 impl RobotState {
-    /// Puts the robot's registers and interrupts back to their
-    /// start-of-battle values.
-    fn reset_registers(&mut self, id: usize) {
+    pub fn new(robot: &Robot) -> Self {
+        let mut vm = Vm::new();
+        vm.code = robot.code.clone();
+        Self {
+            name: robot.name.clone(),
+            hardware: robot.hardware.clone(),
+            team: 0,
+            processor_speed: u32::from(robot.hardware.processor),
+            vm,
+            registers: Registers::for_robot(&robot.hardware, 0),
+            alive: true,
+            death: None,
+            stunned: 0,
+            collision: None,
+            wall: false,
+            last_hitter: None,
+            start: (0, 0),
+        }
+    }
+
+    /// The crash report, if the robot died buggy.
+    pub fn bug(&self) -> Option<&BugReport> {
+        match &self.death {
+            Some(Death {
+                cause: DeathCause::Buggy(report),
+                ..
+            }) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// Puts the robot back in its start-of-battle state at `start`.
+    fn reset(&mut self, id: usize, start: (i32, i32)) {
+        self.vm.reset();
         self.registers = Registers {
-            x: self.x as i32,
-            y: self.y as i32,
+            x: start.0,
+            y: start.1,
             ..Registers::for_robot(&self.hardware, id as i32)
         };
         self.vm.interrupts = Interrupts::new(self.registers.damage);
+        self.alive = true;
+        self.death = None;
+        self.stunned = 0;
+        self.collision = None;
+        self.wall = false;
+        self.last_hitter = None;
+        self.start = start;
+    }
+
+    fn can_act(&self) -> bool {
+        self.stunned == 0 && self.registers.energy >= 1
+    }
+
+    /// Takes one point of collision damage: from the shield if it has any.
+    fn take_collision_hit(&mut self) {
+        if self.registers.shield > 0 {
+            self.registers.shield -= 1;
+        } else {
+            self.registers.damage -= 1;
+        }
+    }
+
+    fn undo_move(&mut self) {
+        self.registers.x -= self.registers.speed_x;
+        self.registers.y -= self.registers.speed_y;
+    }
+
+    fn die(&mut self, chronon: i32, cause: DeathCause) {
+        self.alive = false;
+        self.death = Some(Death { chronon, cause });
+    }
+}
+
+/// What a robot can see of the rest of the arena while it runs, taken just
+/// before its turn.
+#[derive(Debug, Clone, Copy)]
+struct View {
+    robots: i32,
+    teammates: i32,
+    collision: bool,
+    friend: bool,
+    wall: bool,
+}
+
+/// The `RobotIo` a robot runs against: its own registers, plus the arena.
+struct ArenaIo<'a> {
+    regs: &'a mut Registers,
+    rng: &'a mut Rng,
+    view: View,
+}
+
+impl RobotIo for ArenaIo<'_> {
+    fn recall(&mut self, reg: Register) -> Result<i32, VmErrorKind> {
+        Ok(match reg {
+            Register::Collision => i32::from(self.view.collision),
+            Register::Wall => i32::from(self.view.wall),
+            Register::Friend => i32::from(self.view.friend),
+            Register::Robots => self.view.robots,
+            Register::Teammates => self.view.teammates,
+            Register::Random => self.rng.round_scaled(360),
+            _ => return self.regs.recall(reg),
+        })
+    }
+
+    fn store(&mut self, reg: Register, value: i32) -> Result<(), VmErrorKind> {
+        self.regs.store(reg, value)
+    }
+
+    fn set_selector(&mut self, reg: Register, value: i32) {
+        self.regs.set_selector(reg, value);
+    }
+
+    fn in_wall(&mut self) -> bool {
+        self.view.wall
+    }
+
+    fn in_collision(&mut self) -> bool {
+        self.view.collision
     }
 }
 
 pub struct Arena {
     pub robots: Vec<RobotState>,
-    pub shots: VecDeque<Shot>,
+    /// The current chronon, counting from 0.
     pub chronon: i32,
-    pub max_chronons: i32,
     pub running: bool,
+    /// The robot left standing when the battle ended, if exactly one was.
     pub winner: Option<usize>,
+    /// Stop battles at 1500 chronons.
+    pub chronon_limit: bool,
+    /// Robots die below -200 energy (the inverse of "Allow < -200 Energy").
+    pub overloading: bool,
+    /// Robots can move and shoot in the same chronon (the inverse of
+    /// "Disallow Move and Shoot").
+    pub move_and_shoot: bool,
+    /// The seed of the current battle.
+    pub seed: u32,
+    rng: Rng,
+    /// Run robots N..1 instead of 1..N. Flips at the start of each battle.
+    highest_to_lowest: bool,
+    /// VB's HowManyLeft: robots left, or 255 once the battle is ending.
+    how_many_left: i32,
+    /// The chronon the battle stops at, once it is ending.
+    end_at: Option<i32>,
+}
+
+impl Default for Arena {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Arena {
     pub fn new() -> Self {
         Self {
             robots: Vec::new(),
-            shots: VecDeque::new(),
             chronon: 0,
-            max_chronons: 10000,
             running: false,
             winner: None,
+            chronon_limit: false,
+            overloading: true,
+            move_and_shoot: false,
+            seed: 0,
+            rng: Rng::new(0),
+            highest_to_lowest: false,
+            how_many_left: 0,
+            end_at: None,
         }
     }
 
-    pub fn add_robot(&mut self, robot: &Robot, position: usize) {
-        let (x, y, dir) = match position {
-            0 => (50.0, 50.0, Direction::Down),
-            1 => (250.0, 50.0, Direction::Down),
-            2 => (50.0, 250.0, Direction::Up),
-            3 => (250.0, 250.0, Direction::Up),
-            4 => (150.0, 50.0, Direction::Down),
-            5 => (150.0, 250.0, Direction::Up),
-            _ => (150.0, 150.0, Direction::Down),
-        };
-
-        let mut state = RobotState::new(robot, x, y, dir);
-        state.vm.code = robot.code.clone();
-        state.reset_registers(self.robots.len());
-        self.robots.push(state);
+    pub fn add_robot(&mut self, robot: &Robot) {
+        self.robots.push(RobotState::new(robot));
     }
 
+    /// Starts a battle with a seed taken from the clock.
     pub fn start(&mut self) {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos() ^ d.as_secs() as u32);
+        self.start_with_seed(seed);
+    }
+
+    /// Starts a battle: places the robots and resets their state. The same
+    /// seed gives the same battle.
+    pub fn start_with_seed(&mut self, seed: u32) {
+        self.seed = seed;
+        self.rng = Rng::new(seed);
+        let starts = self.place_robots();
+        self.begin(starts);
+    }
+
+    /// Runs the last battle again, from the same start positions and seed.
+    pub fn repeat(&mut self) {
+        self.rng = Rng::new(self.seed);
+        let starts: Vec<_> = self.robots.iter().map(|r| r.start).collect();
+        // Skip the placement draws, so RANDOM gives the same values.
+        self.place_robots();
+        self.highest_to_lowest = !self.highest_to_lowest;
+        self.begin(starts);
+    }
+
+    fn begin(&mut self, starts: Vec<(i32, i32)>) {
+        for (id, (robot, start)) in self.robots.iter_mut().zip(starts).enumerate() {
+            robot.reset(id, start);
+            robot.registers.move_and_shoot_allowed = self.move_and_shoot;
+        }
         self.chronon = 0;
         self.running = true;
         self.winner = None;
-        self.shots.clear();
-
-        for (idx, robot) in self.robots.iter_mut().enumerate() {
-            robot.vm.reset();
-            robot.reset_registers(idx);
-            robot.alive = true;
-            robot.bug = None;
+        self.end_at = None;
+        // With one robot, VB counts 2 so the battle doesn't end at once.
+        self.how_many_left = if self.robots.len() > 1 {
+            self.robots.len() as i32
+        } else {
+            2
+        };
+        if self.robots.len() > 1 {
+            self.highest_to_lowest = !self.highest_to_lowest;
+        } else {
+            self.highest_to_lowest = false;
         }
     }
 
+    /// Random start positions, 15–285 on each axis and more than 40 pixels
+    /// apart (`PlaceRobot`, `MasterPlace2..6`).
+    fn place_robots(&mut self) -> Vec<(i32, i32)> {
+        let mut starts: Vec<(i32, i32)> = Vec::with_capacity(self.robots.len());
+        for _ in 0..self.robots.len() {
+            loop {
+                let x = self.rng.round_scaled(270) + 15;
+                let y = self.rng.round_scaled(270) + 15;
+                let too_close = starts.iter().any(|&(sx, sy)| {
+                    let d = f64::from((sx - x).pow(2) + (sy - y).pow(2)).sqrt();
+                    d.round_ties_even() as i32 <= MIN_START_DISTANCE
+                });
+                if !too_close {
+                    starts.push((x, y));
+                    break;
+                }
+            }
+        }
+        starts
+    }
+
+    /// Runs one chronon.
     pub fn step(&mut self) {
         if !self.running {
             return;
         }
-
+        self.upkeep();
+        self.run_robots();
+        for robot in &mut self.robots {
+            if robot.stunned > 0 {
+                robot.stunned -= 1;
+            }
+        }
+        for robot in &mut self.robots {
+            if robot.alive && robot.registers.damage < 1 {
+                robot.die(self.chronon, DeathCause::Dead);
+            }
+        }
+        self.process_deaths();
         self.chronon += 1;
-
-        for (idx, robot) in self.robots.iter_mut().enumerate() {
-            if !robot.alive {
-                continue;
-            }
-
-            robot.registers.start_chronon(self.chronon);
-            robot
-                .vm
-                .run_chronon(robot.processor_speed, &mut robot.registers);
-            Self::check_bug(robot, idx, self.chronon);
-        }
-
-        self.update_shots();
-        self.check_collisions();
-        self.check_winner();
-    }
-
-    pub fn step_instruction_all(&mut self) {
-        if !self.running {
-            return;
-        }
-
-        for (idx, robot) in self.robots.iter_mut().enumerate() {
-            if !robot.alive || robot.vm.error.is_some() {
-                continue;
-            }
-
-            robot.vm.step_instruction(&mut robot.registers);
-            Self::check_bug(robot, idx, self.chronon);
-        }
-
-        if self.chronon == 0 {
-            self.chronon = 1;
-        }
-    }
-
-    /// Kills a robot whose VM has crashed, and records why.
-    fn check_bug(robot: &mut RobotState, idx: usize, chronon: i32) {
-        if let Some(error) = robot.vm.error {
-            let report = BugReport {
-                robot: idx,
-                chronon,
-                error,
-            };
-            log::warn!("Robot crashed: {report}");
-            robot.bug = Some(report);
-            robot.alive = false;
+        let limit = (self.chronon_limit && self.chronon == CHRONON_LIMIT).then_some(CHRONON_LIMIT);
+        if Some(self.chronon) == self.end_at.or(limit) {
+            self.finish();
         }
     }
 
@@ -239,129 +395,231 @@ impl Arena {
         self.step();
     }
 
-    fn update_shots(&mut self) {
-        for shot in &mut self.shots {
-            shot.x += shot.vx;
-            shot.y += shot.vy;
-            shot.lifetime -= 1;
-        }
-
-        self.shots.retain(|s| {
-            s.lifetime > 0
-                && s.x >= 0.0
-                && s.x < ARENA_SIZE as f64
-                && s.y >= 0.0
-                && s.y < ARENA_SIZE as f64
-        });
+    /// Ends the battle now.
+    pub fn finish(&mut self) {
+        self.running = false;
+        let mut alive = self.robots.iter().enumerate().filter(|(_, r)| r.alive);
+        self.winner = match (alive.next(), alive.next()) {
+            (Some((i, _)), None) => Some(i),
+            _ => None,
+        };
     }
 
-    fn check_collisions(&mut self) {
-        for (idx, robot) in self.robots.iter_mut().enumerate() {
-            if !robot.alive {
+    /// Step 1: shield, energy, movement, collisions and walls.
+    fn upkeep(&mut self) {
+        let n = self.robots.len();
+        for i in 0..n {
+            if !self.robots[i].alive {
                 continue;
             }
+            let chronon = self.chronon;
+            let overloading = self.overloading;
+            let robot = &mut self.robots[i];
+            if robot.stunned == 0 {
+                let max_shield = i32::from(robot.hardware.shield);
+                let r = &mut robot.registers;
+                // Shields drain 2 per chronon above the robot's maximum,
+                // otherwise 1 every other chronon.
+                if r.shield > 0 {
+                    if r.shield > max_shield {
+                        r.shield = (r.shield - 2).max(0);
+                    } else if chronon % 2 == 0 {
+                        r.shield -= 1;
+                    }
+                }
+                if r.energy != r.max_energy {
+                    if r.energy >= OVERLOAD_ENERGY || !overloading {
+                        r.energy = (r.energy + ENERGY_REGEN).min(r.max_energy);
+                    } else {
+                        robot.die(chronon, DeathCause::Overloaded);
+                    }
+                }
+                let r = &mut robot.registers;
+                if r.energy >= 1 {
+                    r.x += r.speed_x;
+                    r.y += r.speed_y;
+                }
+            }
+            self.collide(i);
+            self.touch_walls(i);
+        }
+    }
 
-            if robot.x < 0.0
-                || robot.x >= ARENA_SIZE as f64
-                || robot.y < 0.0
-                || robot.y >= ARENA_SIZE as f64
+    /// Robot-to-robot collisions for robot `i`, as VB does them: each robot
+    /// takes 1 point (shield first) once per chronon and backs off its move.
+    /// Robots later in the order have not moved yet, but back off anyway.
+    fn collide(&mut self, i: usize) {
+        for t in 0..self.robots.len() {
+            if t == i || !self.robots[t].alive {
+                continue;
+            }
+            let (a, b) = (&self.robots[i].registers, &self.robots[t].registers);
+            let d2 = (a.x - b.x).pow(2) + (a.y - b.y).pow(2);
+            if d2 > COLLISION_DISTANCE_SQ {
+                continue;
+            }
+            if self.robots[i].collision.is_none() {
+                let robot = &mut self.robots[i];
+                robot.collision = Some(t);
+                robot.take_collision_hit();
+                if robot.can_act() {
+                    robot.undo_move();
+                }
+            }
+            if self.robots[t].collision.is_none() {
+                let other = &mut self.robots[t];
+                other.collision = Some(i);
+                other.take_collision_hit();
+                // A robot later in the order will regenerate 2 energy
+                // before its own move this chronon.
+                let energy = other.registers.energy + if t > i { ENERGY_REGEN } else { 0 };
+                if other.stunned == 0 && energy >= 1 {
+                    other.undo_move();
+                }
+            }
+        }
+    }
+
+    /// Wall contact for robot `i`: 5 points (shield first) every chronon it
+    /// touches, and it is pushed back inside the arena.
+    fn touch_walls(&mut self, i: usize) {
+        let robot = &mut self.robots[i];
+        let r = &mut robot.registers;
+        let near = |v: i32| !(WALL_MARGIN..=ARENA_MAX - WALL_MARGIN).contains(&v);
+        robot.wall = near(r.x) || near(r.y);
+        if robot.wall {
+            r.damage = r.damage.min(r.damage - WALL_DAMAGE + r.shield);
+            r.shield = (r.shield - WALL_DAMAGE).max(0);
+            r.x = r.x.clamp(0, ARENA_MAX);
+            r.y = r.y.clamp(0, ARENA_MAX);
+        }
+    }
+
+    /// Step 2: each robot runs its code.
+    fn run_robots(&mut self) {
+        let n = self.robots.len();
+        for k in 0..n {
+            let i = if self.highest_to_lowest { n - 1 - k } else { k };
+            if !self.robots[i].alive || !self.robots[i].can_act() {
+                continue;
+            }
+            let view = self.view(i);
+            let chronon = self.chronon;
+            let robot = &mut self.robots[i];
+            robot.registers.start_chronon(chronon);
+            let mut io = ArenaIo {
+                regs: &mut robot.registers,
+                rng: &mut self.rng,
+                view,
+            };
+            robot.vm.run_chronon(robot.processor_speed, &mut io);
+            if let Some(error) = robot.vm.error {
+                let report = BugReport {
+                    robot: i,
+                    chronon,
+                    error,
+                };
+                log::warn!("Robot crashed: {report}");
+                robot.die(chronon, DeathCause::Buggy(report));
+            }
+        }
+    }
+
+    fn view(&self, i: usize) -> View {
+        let me = &self.robots[i];
+        let robots = if self.how_many_left == LAST_ONE_STANDING || self.robots.len() < 2 {
+            1
+        } else {
+            self.how_many_left
+        };
+        let teammates = self
+            .robots
+            .iter()
+            .enumerate()
+            .filter(|&(j, r)| j != i && r.alive && r.team == me.team)
+            .count() as i32;
+        let friend = me
+            .collision
+            .is_some_and(|c| me.team != 0 && self.robots[c].team == me.team);
+        View {
+            robots,
+            teammates,
+            collision: me.collision.is_some(),
+            friend,
+            wall: me.wall,
+        }
+    }
+
+    /// Step 4: robots that died this chronon leave the arena, and the battle
+    /// starts ending once one robot or team is left.
+    fn process_deaths(&mut self) {
+        for i in 0..self.robots.len() {
+            let died_now = self.robots[i]
+                .death
+                .as_ref()
+                .is_some_and(|d| d.chronon == self.chronon);
+            if died_now {
+                self.handle_death(i);
+            }
+        }
+        for robot in &mut self.robots {
+            robot.collision = None;
+        }
+    }
+
+    fn handle_death(&mut self, i: usize) {
+        let robot = &mut self.robots[i];
+        (robot.registers.x, robot.registers.y) = GRAVEYARD;
+        // Kill credit: not for wall or collision deaths, or for killing
+        // yourself or a teammate.
+        if robot
+            .death
+            .as_ref()
+            .is_some_and(|d| d.cause == DeathCause::Dead)
+        {
+            let r = &robot.registers;
+            let by_collision = robot.collision.is_some() && r.damage + 1 > 0;
+            let by_wall = robot.wall && r.damage + WALL_DAMAGE > 0;
+            if let Some(killer) = robot.last_hitter.filter(|&k| k != i)
+                && !by_collision
+                && !by_wall
             {
-                robot.alive = false;
-                robot.damage = 1000;
-            }
-
-            for shot in &self.shots {
-                if shot.owner == idx {
-                    continue;
-                }
-
-                let dx = robot.x - shot.x;
-                let dy = robot.y - shot.y;
-                let dist = (dx * dx + dy * dy).sqrt();
-
-                if dist < 10.0 {
-                    robot.damage += shot.damage;
-                    if robot.shield > 0 {
-                        robot.shield -= shot.damage / 2;
-                        if robot.shield < 0 {
-                            robot.damage = -robot.shield;
-                            robot.shield = 0;
-                        }
-                    }
-
-                    if robot.damage >= robot.energy {
-                        robot.alive = false;
-                    }
+                let team = robot.team;
+                if team == 0 || self.robots[killer].team != team {
+                    self.robots[killer].registers.kills += 1;
                 }
             }
         }
-    }
+        // Stops a dead robot showing up on DOPPLER.
+        self.robots[i].registers.energy = -10;
 
-    fn check_winner(&mut self) {
-        let alive_count = self.robots.iter().filter(|r| r.alive).count();
-
-        if alive_count <= 1 {
-            self.running = false;
-            self.winner = self.robots.iter().position(|r| r.alive);
-        }
-
-        if self.chronon >= self.max_chronons {
-            self.running = false;
-            let max_energy = self.robots.iter().map(|r| r.energy - r.damage).max();
-            if let Some(max) = max_energy {
-                self.winner = self.robots.iter().position(|r| r.energy - r.damage == max);
+        self.how_many_left -= 1;
+        let left = self.how_many_left;
+        for robot in &mut self.robots {
+            if left < robot.vm.interrupts.param(Interrupt::Robots) {
+                robot.vm.interrupts.queue(Interrupt::Robots);
             }
         }
-    }
 
-    pub fn fire_weapon(&mut self, robot_idx: usize, weapon: Weapon, power: i32) {
-        if robot_idx >= self.robots.len() {
-            return;
+        let team = self.robots[i].team;
+        let teammates_left = self
+            .robots
+            .iter()
+            .filter(|r| r.team == team && r.alive)
+            .count() as i32;
+        for robot in self.robots.iter_mut().filter(|r| r.team == team) {
+            if teammates_left <= robot.vm.interrupts.param(Interrupt::Teammates) {
+                robot.vm.interrupts.queue(Interrupt::Teammates);
+            }
+        }
+        if teammates_left == 0 {
+            self.how_many_left = 0;
         }
 
-        let robot = &self.robots[robot_idx];
-        if !robot.alive {
-            return;
+        if self.how_many_left <= 1 {
+            self.end_at = Some(self.chronon + END_DELAY);
+            self.how_many_left = LAST_ONE_STANDING;
         }
-
-        let (vx, vy) = match robot.direction {
-            Direction::Up => (0.0, -power as f64),
-            Direction::Right => (power as f64, 0.0),
-            Direction::Down => (0.0, power as f64),
-            Direction::Left => (-power as f64, 0.0),
-        };
-
-        let damage = match weapon {
-            Weapon::Bullet => 10,
-            Weapon::Missile => 30,
-            Weapon::Hellbore => 50,
-            Weapon::Laser => 5,
-            Weapon::Mine => 0,
-            Weapon::TacNuke => 100,
-            Weapon::Stunner => 0,
-            Weapon::Drone => 20,
-            Weapon::MegaNuke => 200,
-            Weapon::None => 0,
-        };
-
-        let shot = Shot {
-            x: robot.x,
-            y: robot.y,
-            vx,
-            vy,
-            weapon,
-            owner: robot_idx,
-            damage,
-            lifetime: 100,
-        };
-
-        self.shots.push_back(shot);
-    }
-}
-
-impl Default for Arena {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -371,12 +629,47 @@ mod tests {
     use crate::arena::vm::Instruction;
 
     const JUMP: i16 = 20104;
+    const SYNC: i16 = 20136;
+    const STORE: i16 = 20100;
+    const RECALL: i16 = 20109;
+
+    /// A robot that does nothing, forever.
+    const IDLE: [i16; 3] = [SYNC, 0, JUMP];
 
     fn robot(code: &[i16], processor: u8) -> Robot {
-        let mut robot = Robot::default();
-        robot.code = code.to_vec();
+        let mut robot = Robot {
+            code: code.to_vec(),
+            ..Robot::default()
+        };
         robot.hardware.processor = processor;
+        robot.hardware.energy = 100;
+        robot.hardware.damage = 100;
+        robot.hardware.shield = 0;
         robot
+    }
+
+    fn reg(r: Register) -> i16 {
+        r.to_magic()
+    }
+
+    /// An arena with these robots, started with seed 1.
+    fn arena(robots: &[Robot]) -> Arena {
+        let mut arena = Arena::new();
+        for r in robots {
+            arena.add_robot(r);
+        }
+        arena.start_with_seed(1);
+        arena
+    }
+
+    /// Moves robot `i` to (x, y), away from walls and others by default.
+    fn put(arena: &mut Arena, i: usize, x: i32, y: i32) {
+        arena.robots[i].registers.x = x;
+        arena.robots[i].registers.y = y;
+    }
+
+    fn regs(arena: &Arena, i: usize) -> &Registers {
+        &arena.robots[i].registers
     }
 
     #[test]
@@ -388,7 +681,7 @@ mod tests {
 
     #[test]
     fn robot_state_takes_processor_speed_from_hardware() {
-        let state = RobotState::new(&robot(&[20110], 30), 0.0, 0.0, Direction::Up);
+        let state = RobotState::new(&robot(&[20110], 30));
         assert_eq!(state.processor_speed, 30);
     }
 
@@ -396,10 +689,9 @@ mod tests {
     fn looping_robots_run_one_budget_per_chronon() {
         // 0: 1  1: 0  2: JUMP -- an endless loop, like every real robot.
         let looping = [1, 0, JUMP];
-        let mut arena = Arena::new();
-        arena.add_robot(&robot(&looping, 10), 0);
-        arena.add_robot(&robot(&looping, 5), 1);
-        arena.start();
+        let mut arena = arena(&[robot(&looping, 10), robot(&looping, 5)]);
+        put(&mut arena, 0, 100, 100);
+        put(&mut arena, 1, 200, 200);
 
         arena.step();
         assert_eq!(arena.chronon, 1);
@@ -410,99 +702,442 @@ mod tests {
         assert_eq!(arena.robots[1].vm.ip, 2);
 
         arena.step();
-        assert_eq!(arena.chronon, 2);
-        // Each robot resumes where it stopped.
         assert_eq!(arena.robots[0].vm.stack, vec![1, 1, 1, 1, 1, 1, 1, 0]);
         assert_eq!(arena.robots[1].vm.stack, vec![1, 1, 1, 1]);
     }
 
     #[test]
-    fn step_chronon_matches_step() {
-        let mut arena = Arena::new();
-        arena.add_robot(&robot(&[1, 0, JUMP], 15), 0);
-        arena.add_robot(&robot(&[1, 0, JUMP], 15), 1);
-        arena.start();
-        arena.step_chronon();
-        assert_eq!(arena.chronon, 1);
-        // 15 instructions = five full "1 0 JUMP" loops.
-        assert_eq!(arena.robots[0].vm.stack, vec![1; 5]);
-        assert_eq!(arena.robots[0].vm.ip, 0);
-    }
-
-    #[test]
-    fn robot_with_runtime_error_dies() {
+    fn robot_with_runtime_error_dies_buggy() {
         let plus = Instruction::Plus.to_magic();
-        let mut arena = Arena::new();
-        arena.add_robot(&robot(&[plus], 10), 0);
-        arena.add_robot(&robot(&[1, 0, JUMP], 10), 1);
-        arena.add_robot(&robot(&[1, 0, JUMP], 10), 2);
-        arena.start();
+        let mut arena = arena(&[robot(&[plus], 10), robot(&IDLE, 10), robot(&IDLE, 10)]);
         arena.step();
         assert!(!arena.robots[0].alive);
         assert!(arena.robots[1].alive && arena.robots[2].alive);
         assert!(arena.running);
 
-        let bug = arena.robots[0].bug.as_ref().expect("bug report");
-        assert_eq!(bug.robot, 0);
-        assert_eq!(bug.chronon, 1);
-        assert_eq!(bug.error.ip, 0);
+        let death = arena.robots[0].death.as_ref().unwrap();
+        assert_eq!(death.to_string(), "Buggy - Time: 0");
+        let bug = arena.robots[0].bug().expect("bug report");
+        assert_eq!((bug.robot, bug.chronon, bug.error.ip), (0, 0, 0));
         assert_eq!(
             bug.to_string(),
-            "Stack underflow +\nInstruction No. 0\nRobot 0, chronon 1"
+            "Stack underflow +\nInstruction No. 0\nRobot 0, chronon 0"
         );
-        assert!(arena.robots[1].bug.is_none());
+        assert_eq!((regs(&arena, 0).x, regs(&arena, 0).y), GRAVEYARD);
 
-        // A new battle revives the robot and clears the report.
-        arena.start();
-        assert!(arena.robots[0].alive && arena.robots[0].bug.is_none());
+        // A new battle revives the robot.
+        arena.start_with_seed(2);
+        assert!(arena.robots[0].alive && arena.robots[0].death.is_none());
     }
 
     #[test]
     fn robots_read_their_own_registers() {
-        use crate::arena::vm::Register;
-        let recall = Instruction::Recall.to_magic();
         // CHRONON' RECALL  ID' RECALL  SYNC  0 JUMP
         let code = [
-            Register::Chronon.to_magic(),
-            recall,
-            Register::Id.to_magic(),
-            recall,
-            Instruction::Sync.to_magic(),
+            reg(Register::Chronon),
+            RECALL,
+            reg(Register::Id),
+            RECALL,
+            SYNC,
             0,
             JUMP,
         ];
-        let mut arena = Arena::new();
-        arena.add_robot(&robot(&code, 10), 0);
-        arena.add_robot(&robot(&code, 10), 1);
-        arena.start();
+        let mut arena = arena(&[robot(&code, 10), robot(&code, 10)]);
         arena.step();
         arena.step();
-        assert_eq!(arena.robots[0].vm.stack, vec![1, 0, 2, 0]);
-        assert_eq!(arena.robots[1].vm.stack, vec![1, 1, 2, 1]);
+        assert_eq!(arena.robots[0].vm.stack, vec![0, 0, 1, 0]);
+        assert_eq!(arena.robots[1].vm.stack, vec![0, 1, 1, 1]);
     }
 
     #[test]
     fn start_resets_registers() {
-        let store = Instruction::Store.to_magic();
-        let aim = crate::arena::vm::Register::Aim.to_magic();
-        let mut arena = Arena::new();
-        arena.add_robot(&robot(&[90, aim, store, 0, JUMP], 10), 0);
-        arena.start();
+        let mut arena = arena(&[robot(&[45, reg(Register::Aim), STORE, 0, JUMP], 10)]);
+        assert_eq!(regs(&arena, 0).aim, 90);
         arena.step();
-        assert_eq!(arena.robots[0].registers.aim, 90);
-        arena.start();
-        assert_eq!(arena.robots[0].registers.aim, 0);
-        assert_eq!(arena.robots[0].registers.x, 50);
+        assert_eq!(regs(&arena, 0).aim, 45);
+        arena.start_with_seed(1);
+        assert_eq!(regs(&arena, 0).aim, 90);
     }
 
     #[test]
     fn damage_interrupt_starts_at_the_damage_rating() {
-        use crate::arena::interrupts::Interrupt;
-        let mut r = robot(&[0, JUMP], 10);
+        let mut r = robot(&IDLE, 10);
         r.hardware.damage = 60;
-        let mut arena = Arena::new();
-        arena.add_robot(&r, 0);
-        arena.start();
+        let arena = arena(&[r]);
         assert_eq!(arena.robots[0].vm.interrupts.param(Interrupt::Damage), 60);
+    }
+
+    #[test]
+    fn placement_is_random_spread_out_and_repeatable() {
+        let robots = vec![robot(&IDLE, 5); 6];
+        let a = arena(&robots);
+        for (i, r) in a.robots.iter().enumerate() {
+            let (x, y) = r.start;
+            assert!((15..=285).contains(&x) && (15..=285).contains(&y));
+            assert_eq!((r.registers.x, r.registers.y), (x, y));
+            for other in &a.robots[..i] {
+                let d = f64::from((other.start.0 - x).pow(2) + (other.start.1 - y).pow(2)).sqrt();
+                assert!(d.round_ties_even() > 40.0);
+            }
+        }
+        let b = arena(&robots);
+        let starts = |a: &Arena| a.robots.iter().map(|r| r.start).collect::<Vec<_>>();
+        assert_eq!(starts(&a), starts(&b));
+        let mut c = arena(&robots);
+        c.start_with_seed(99);
+        assert_ne!(starts(&a), starts(&c));
+    }
+
+    #[test]
+    fn repeat_battle_reuses_start_positions_and_random_values() {
+        let code = [reg(Register::Random), RECALL, SYNC, 0, JUMP];
+        let mut arena = arena(&[robot(&code, 5), robot(&IDLE, 5)]);
+        let starts: Vec<_> = arena.robots.iter().map(|r| r.start).collect();
+        for _ in 0..5 {
+            arena.step();
+        }
+        let randoms = arena.robots[0].vm.stack.clone();
+        assert!(randoms.iter().all(|v| (0..=360).contains(v)));
+
+        // Repeat Battle: same start positions, same RANDOM values.
+        arena.repeat();
+        assert_eq!(
+            arena.robots.iter().map(|r| r.start).collect::<Vec<_>>(),
+            starts
+        );
+        for _ in 0..5 {
+            arena.step();
+        }
+        assert_eq!(arena.robots[0].vm.stack, randoms);
+    }
+
+    #[test]
+    fn energy_regenerates_two_per_chronon_up_to_max() {
+        let mut arena = arena(&[robot(&IDLE, 5)]);
+        put(&mut arena, 0, 150, 150);
+        arena.robots[0].registers.energy = 95;
+        arena.step();
+        assert_eq!(regs(&arena, 0).energy, 97);
+        arena.step();
+        arena.step();
+        assert_eq!(regs(&arena, 0).energy, 100);
+    }
+
+    #[test]
+    fn robots_with_no_energy_are_frozen() {
+        let code = [1, SYNC, 0, JUMP];
+        let mut arena = arena(&[robot(&code, 5)]);
+        put(&mut arena, 0, 150, 150);
+        arena.robots[0].registers.energy = -3;
+        arena.robots[0].registers.speed_x = 5;
+        arena.step(); // -1: frozen
+        assert!(arena.robots[0].vm.stack.is_empty());
+        assert_eq!(regs(&arena, 0).x, 150);
+        arena.step(); // 1: moves and runs
+        assert_eq!(arena.robots[0].vm.stack, vec![1]);
+        assert_eq!(regs(&arena, 0).x, 155);
+    }
+
+    #[test]
+    fn overloading_kills_below_minus_200_energy() {
+        let mut arena = arena(&[robot(&IDLE, 5), robot(&IDLE, 5)]);
+        put(&mut arena, 0, 100, 100);
+        put(&mut arena, 1, 200, 200);
+        arena.robots[0].registers.energy = -201;
+        arena.step();
+        let death = arena.robots[0].death.as_ref().unwrap();
+        assert_eq!(death.cause, DeathCause::Overloaded);
+        assert_eq!(death.to_string(), "Overloaded - Time: 0");
+
+        let mut arena2 = arena;
+        arena2.overloading = false;
+        arena2.start_with_seed(1);
+        put(&mut arena2, 0, 100, 100);
+        put(&mut arena2, 1, 200, 200);
+        arena2.robots[0].registers.energy = -201;
+        arena2.step();
+        assert!(arena2.robots[0].alive);
+        assert_eq!(regs(&arena2, 0).energy, -199);
+    }
+
+    #[test]
+    fn shields_decay() {
+        let mut r = robot(&IDLE, 5);
+        r.hardware.shield = 25;
+        let mut arena = arena(&[r]);
+        put(&mut arena, 0, 150, 150);
+        arena.robots[0].registers.shield = 20;
+        arena.step(); // chronon 0: even, -1
+        assert_eq!(regs(&arena, 0).shield, 19);
+        arena.step(); // chronon 1: odd
+        assert_eq!(regs(&arena, 0).shield, 19);
+        // Above the hardware maximum: 2 per chronon.
+        arena.robots[0].registers.shield = 30;
+        arena.step();
+        assert_eq!(regs(&arena, 0).shield, 28);
+        arena.step();
+        assert_eq!(regs(&arena, 0).shield, 26);
+        arena.robots[0].registers.shield = 1;
+        arena.robots[0].hardware.shield = 0;
+        arena.step();
+        assert_eq!(regs(&arena, 0).shield, 0);
+    }
+
+    #[test]
+    fn robots_move_by_their_speed() {
+        let mut arena = arena(&[robot(&IDLE, 5)]);
+        put(&mut arena, 0, 150, 150);
+        arena.robots[0].registers.speed_x = 3;
+        arena.robots[0].registers.speed_y = -4;
+        arena.step();
+        assert_eq!((regs(&arena, 0).x, regs(&arena, 0).y), (153, 146));
+    }
+
+    #[test]
+    fn walls_cost_five_points_and_push_back() {
+        let mut arena = arena(&[robot(&IDLE, 5)]);
+        put(&mut arena, 0, 295, 150);
+        arena.robots[0].registers.speed_x = 10;
+        arena.robots[0].hardware.shield = 25;
+        arena.robots[0].registers.shield = 4;
+        arena.step();
+        // Shield decays to 3 first, absorbs 3 of the 5 points.
+        let r = regs(&arena, 0);
+        assert_eq!((r.x, r.shield, r.damage), (300, 0, 98));
+        assert!(arena.robots[0].wall);
+        arena.step();
+        assert_eq!(regs(&arena, 0).damage, 93);
+        // Inside again: no damage.
+        arena.robots[0].registers.speed_x = -20;
+        arena.step();
+        assert!(!arena.robots[0].wall);
+        assert_eq!(regs(&arena, 0).damage, 93);
+    }
+
+    #[test]
+    fn wall_edges_match_vb() {
+        for (x, wall) in [(9, true), (10, false), (290, false), (291, true)] {
+            let mut arena = arena(&[robot(&IDLE, 5)]);
+            put(&mut arena, 0, x, 150);
+            arena.step();
+            assert_eq!(arena.robots[0].wall, wall, "{x}");
+        }
+    }
+
+    #[test]
+    fn collisions_cost_one_point_and_undo_the_move() {
+        let mut arena = arena(&[robot(&IDLE, 5), robot(&IDLE, 5)]);
+        put(&mut arena, 0, 100, 100);
+        put(&mut arena, 1, 125, 100);
+        arena.robots[0].registers.speed_x = 10;
+        arena.robots[1].hardware.shield = 25;
+        arena.robots[1].registers.shield = 3;
+        arena.step();
+        // Robot 0 moved to 110 (15 apart), collided and backed off.
+        assert_eq!(regs(&arena, 0).x, 100);
+        assert_eq!(regs(&arena, 0).damage, 99);
+        // Robot 1's shield decayed to 2, then absorbed the hit.
+        assert_eq!(regs(&arena, 1).shield, 1);
+        assert_eq!(regs(&arena, 1).damage, 100);
+        // Collision flags are cleared at the end of each chronon.
+        assert_eq!(arena.robots[0].collision, None);
+    }
+
+    #[test]
+    fn robots_see_collision_wall_and_robots_registers() {
+        // COLLISION' RECALL  WALL' RECALL  ROBOTS' RECALL  TEAMMATES' RECALL  FRIEND' RECALL  SYNC  0 JUMP
+        let code = [
+            reg(Register::Collision),
+            RECALL,
+            reg(Register::Wall),
+            RECALL,
+            reg(Register::Robots),
+            RECALL,
+            reg(Register::Teammates),
+            RECALL,
+            reg(Register::Friend),
+            RECALL,
+            SYNC,
+            0,
+            JUMP,
+        ];
+        let mut arena = arena(&[robot(&code, 15), robot(&IDLE, 5), robot(&IDLE, 5)]);
+        arena.robots[0].team = 1;
+        arena.robots[1].team = 1;
+        put(&mut arena, 0, 5, 100);
+        put(&mut arena, 1, 15, 100);
+        put(&mut arena, 2, 200, 200);
+        arena.step();
+        // Colliding with a teammate, against the wall, 3 robots, 1 teammate.
+        assert_eq!(arena.robots[0].vm.stack, vec![1, 1, 3, 1, 1]);
+    }
+
+    #[test]
+    fn death_by_damage_and_the_battle_ends_20_chronons_later() {
+        let mut arena = arena(&[robot(&IDLE, 5), robot(&IDLE, 5)]);
+        put(&mut arena, 0, 100, 100);
+        put(&mut arena, 1, 200, 200);
+        arena.robots[1].registers.damage = 0;
+        arena.step();
+        assert!(!arena.robots[1].alive);
+        assert_eq!(
+            arena.robots[1].death.as_ref().unwrap().to_string(),
+            "Dead - Time: 0"
+        );
+        // The chronon it died in counts: 20 chronons run in all.
+        for _ in 0..18 {
+            arena.step();
+            assert!(arena.running);
+        }
+        arena.step();
+        assert!(!arena.running);
+        assert_eq!(arena.chronon, 20);
+        assert_eq!(arena.winner, Some(0));
+    }
+
+    #[test]
+    fn one_robot_battles_end_when_it_dies() {
+        let mut arena = arena(&[robot(&IDLE, 5)]);
+        put(&mut arena, 0, 150, 150);
+        for _ in 0..50 {
+            arena.step();
+        }
+        assert!(arena.running);
+        arena.robots[0].registers.damage = 0;
+        arena.step();
+        for _ in 0..20 {
+            arena.step();
+        }
+        assert!(!arena.running);
+        assert_eq!(arena.winner, None);
+    }
+
+    #[test]
+    fn chronon_limit_stops_at_1500() {
+        let mut arena = arena(&[robot(&IDLE, 5), robot(&IDLE, 5)]);
+        arena.chronon_limit = true;
+        put(&mut arena, 0, 100, 100);
+        put(&mut arena, 1, 200, 200);
+        for _ in 0..1499 {
+            arena.step();
+        }
+        assert!(arena.running);
+        arena.step();
+        assert!(!arena.running);
+        assert_eq!(arena.winner, None);
+    }
+
+    #[test]
+    fn deaths_queue_robots_and_teammates_interrupts() {
+        let mut arena = arena(&[
+            robot(&IDLE, 5),
+            robot(&IDLE, 5),
+            robot(&IDLE, 5),
+            robot(&IDLE, 5),
+        ]);
+        for (i, x) in [50, 100, 150, 200].into_iter().enumerate() {
+            put(&mut arena, i, x, 150);
+            arena.robots[i]
+                .vm
+                .interrupts
+                .set_handler(Interrupt::Robots, 0, 0);
+        }
+        arena.robots[0]
+            .vm
+            .interrupts
+            .set_param(Interrupt::Robots, 3);
+        arena.robots[1]
+            .vm
+            .interrupts
+            .set_param(Interrupt::Robots, 2);
+        arena.robots[0]
+            .vm
+            .interrupts
+            .set_handler(Interrupt::Teammates, 1, 0);
+        arena.robots[0].team = 2;
+        arena.robots[3].team = 2;
+        arena.robots[3].registers.damage = 0;
+        arena.step();
+        let kinds = |i: usize| {
+            arena.robots[i]
+                .vm
+                .interrupts
+                .queue
+                .iter()
+                .map(|q| q.kind)
+                .collect::<Vec<_>>()
+        };
+        // 3 robots are left. ROBOTS fires when that is below the
+        // parameter: not for robot 0 (3) or robot 1 (2). Robot 0's team
+        // has 1 robot left, within TEAMMATES' default of 5.
+        assert_eq!(kinds(0), vec![Interrupt::Teammates]);
+        assert!(kinds(1).is_empty());
+        // The default parameter is 6, so robot 2 hears it.
+        assert_eq!(kinds(2), vec![Interrupt::Robots]);
+    }
+
+    #[test]
+    fn last_team_standing_ends_the_battle() {
+        let mut arena = arena(&[robot(&IDLE, 5), robot(&IDLE, 5), robot(&IDLE, 5)]);
+        for (i, x) in [50, 150, 250].into_iter().enumerate() {
+            put(&mut arena, i, x, 150);
+        }
+        arena.robots[0].team = 1;
+        arena.robots[1].team = 1;
+        arena.robots[2].team = 2;
+        arena.robots[2].registers.damage = 0;
+        arena.step();
+        for _ in 0..20 {
+            arena.step();
+        }
+        assert!(!arena.running);
+        // Two robots are left, so there is no single winner.
+        assert_eq!(arena.winner, None);
+    }
+
+    #[test]
+    fn kill_credit_goes_to_the_last_hitter() {
+        let mut arena = arena(&[robot(&IDLE, 5), robot(&IDLE, 5)]);
+        put(&mut arena, 0, 100, 100);
+        put(&mut arena, 1, 200, 200);
+        arena.robots[1].registers.damage = 0;
+        arena.robots[1].last_hitter = Some(0);
+        arena.step();
+        assert_eq!(regs(&arena, 0).kills, 1);
+    }
+
+    #[test]
+    fn no_kill_credit_for_wall_deaths() {
+        let mut arena = arena(&[robot(&IDLE, 5), robot(&IDLE, 5)]);
+        put(&mut arena, 0, 100, 100);
+        put(&mut arena, 1, 295, 200);
+        arena.robots[1].registers.damage = 3;
+        arena.robots[1].last_hitter = Some(0);
+        arena.step();
+        assert!(!arena.robots[1].alive);
+        assert_eq!(regs(&arena, 0).kills, 0);
+    }
+
+    #[test]
+    fn evaluation_order_alternates_between_battles() {
+        let mut arena = arena(&[robot(&IDLE, 5), robot(&IDLE, 5)]);
+        let first = arena.highest_to_lowest;
+        arena.start_with_seed(1);
+        assert_ne!(arena.highest_to_lowest, first);
+    }
+
+    #[test]
+    fn wall_interrupt_fires_through_the_engine() {
+        // 0: 10 WALL' SETINT  3: INTON  4: SYNC  5: 4 JUMP ... 10: 99 SYNC
+        let mut code = vec![10, reg(Register::Wall), 20156, 20153, SYNC, 4, JUMP];
+        code.resize(10, 20111);
+        code.extend([99, SYNC, 10, JUMP]);
+        let mut arena = arena(&[robot(&code, 10)]);
+        put(&mut arena, 0, 150, 150);
+        arena.step();
+        assert!(arena.robots[0].vm.stack.is_empty());
+        put(&mut arena, 0, 5, 150);
+        arena.step();
+        assert_eq!(arena.robots[0].vm.stack.last(), Some(&99));
     }
 }

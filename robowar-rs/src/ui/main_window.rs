@@ -153,7 +153,14 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
             .iter()
             .enumerate()
             .filter(|(_, r)| r.alive)
-            .map(|(i, r)| format!("R{}: E={}", i + 1, r.energy - r.damage))
+            .map(|(i, r)| {
+                format!(
+                    "R{}: E={} D={}",
+                    i + 1,
+                    r.registers.energy,
+                    r.registers.damage
+                )
+            })
             .collect();
         if !robot_info.is_empty() {
             status_label2.set_text(&robot_info.join(", "));
@@ -191,7 +198,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
 
         if loaded.is_empty() && !sample_robots.is_empty() {
             for (i, robot) in sample_robots.iter().take(4).enumerate() {
-                arena.add_robot(robot, i);
+                arena.add_robot(robot);
                 loaded.push(robot.clone());
 
                 let robot_label = gtk::Label::new(Some(&format!("{}. {}", i + 1, robot.name)));
