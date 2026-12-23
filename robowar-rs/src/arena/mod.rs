@@ -22,5 +22,3 @@ pub mod scoring;
 pub mod compiler;
 
 pub mod engine;
-
-pub mod renderer;

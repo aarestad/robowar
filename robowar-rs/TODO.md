@@ -133,16 +133,19 @@ What already matches the VB reference (only worth keeping as building blocks):
 
 ## P4: Arena UI (§8)
 
-- [ ] Draw the arena (300×300, scaled): robots with icons, turret marker (line/dot/none), projectiles, explosions
-- [ ] Animation loop at the chosen speed (Fast, Normal, Slow at 30 cps, Slower at 12, Slowest at 2), plus No Display and Ultra
-- [ ] Roster of 6: New, Load (real file chooser), Duplicate, Close, Save As, Rename, Delete
-- [ ] Each robot's energy and damage, or its death status; score; chronon counter; chronons per second
-- [ ] Battle/Halt button that actually runs the battle (the Start Battle button only changes the label)
-- [ ] Team assignment (None/1/2/3)
-- [ ] Repeat Battle (same seed and placement)
-- [ ] Reset History / Show History
+- [x] Draw the arena (300×300, scaled; `ui/arena_view.rs`): VB's shot visuals (missile lines, hellbore and hit dots, stunner crosses, growing blast rings, mine rings, laser beams), robots as numbered discs with a shield ring and the turret line/dot/none
+- [ ] Robot icons from the `.rwr` files in place of the discs
+- [x] Animation loop at the chosen speed (Slowest 2, Slower 12, Slow 30, Normal 70 chronons/second; Fast; No Display and Ultra skip drawing), saved as VB's `battle_speed`
+- [ ] Roster of 6: up to 6 robots added from the bundled samples, with Remove; still to do: New, Load (real file chooser), Duplicate, Close, Save As, Rename, Delete
+- [x] Each robot's energy and damage, or its death status; score; chronon counter; chronons per second
+- [x] Battle/Halt (Halt pauses), Step, End Battle
+- [x] Team assignment (None/1/2/3), locked during a battle
+- [x] Repeat Battle (same seed and placement)
+- [x] Reset History
+- [ ] Show History (P7's History window)
 - [ ] Sound on/off; Auto No Sound
-- [ ] Preference toggles: 1500-chronon limit, Disallow Move and Shoot, Allow < −200 Energy, Deactivate DEBUG; persist them through `config::save_preferences` (currently `#[allow(dead_code)]`)
+- [x] Preference toggles: 1500-chronon limit, Disallow Move and Shoot, Allow < −200 Energy, Mac scoring; saved to the user config folder through `config::save_preferences`
+- [ ] Deactivate DEBUG toggle
 - [ ] Drag robots while debugging
 - [ ] Death animation and sounds
 

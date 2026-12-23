@@ -1,5 +1,6 @@
 pub mod about;
 pub mod app;
+pub mod arena_view;
 pub mod choose_icon;
 pub mod creating_log;
 pub mod debugger;
