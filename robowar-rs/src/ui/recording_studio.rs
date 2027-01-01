@@ -14,6 +14,7 @@ use crate::arena::robot::SLOTS;
 use crate::arena::sound::slot_name;
 use crate::audio;
 use crate::ui::dialogs;
+use crate::ui::stations::{self, Station, Switch};
 
 pub type Sounds = [Option<Vec<u8>>; SLOTS];
 
@@ -201,6 +202,7 @@ pub fn create_recording_studio(
     parent: &impl IsA<gtk::Window>,
     robot: &Robot,
     on_save: impl Fn(Sounds) + 'static,
+    switch: Switch,
 ) -> gtk::Window {
     let window = gtk::Window::builder()
         .title(format!("Recording Studio — {}", robot.name))
@@ -327,5 +329,11 @@ pub fn create_recording_studio(
         });
     }
     window.add_controller(keys);
+    {
+        let studio = studio.clone();
+        stations::add_station_keys(&window, Station::RecordingStudio, switch, move || {
+            studio.save_and_close()
+        });
+    }
     window
 }

@@ -151,7 +151,7 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 - [x] Turret shape (line/dot/none)
 - [x] Running point total plus class label (Little Leaguer 0–2, Mortal 3–9, Titan 10–23; "Australian Ruler" / "23 >" above the store's values, "?" between them)
 - [x] Edit the **selected** robot (modal) and save the result to its `.rwr` and every copy in the roster (`SkrivHardware`). Cancel, Escape and the close button ask before dropping changes (VB saved on close)
-- [ ] VB's F2/F4/F5 keys (save, then open the Drafting Board, Icon Factory or Recording Studio)
+- [x] VB's F-keys (`ui/stations.rs`): F1 Arena, F2 Drafting Board, F3 Hardware Store, F4 Icon Factory, F5 Recording Studio, from the main window and every station; leaving a station saves it, as VB did on unload. A View menu in the main window and the Drafting Board, as in VB
 
 ### Drafting Board (§10)
 - [x] Compile the buffer into the robot (P3), with the code length shown and the bad token selected on an error
@@ -181,7 +181,7 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 - [x] Recording Studio window (Sounds button): 10 slots (0 Death, 1 Collision, 2 Block, 3 Hit, 4–9 user) with Choose/Replace (`.wav`, checked playable), Play, Delete, and Export (new); shows each sound's length and size; Save writes the robot file and its duplicates, Cancel/Escape/close ask first
 - [x] Engine hooks (`arena::sound`): weapon sounds (bullet, missile, hellbore, mine, laser, drone at most every 3 chronons), blasts, hit/block, collisions, walls, deaths, BEEP and SND0–9; a robot's own sounds 0–3 replace the stock ones as in VB
 - [x] Playback through `rodio` (`audio` feature, on by default; WAV only): each sound cuts off the last, as `sndPlaySound` did; Options ▸ Sounds turns it off; Fast, No Display and Ultra are silent, as in VB
-- [ ] VB's F1–F4 keys to switch to the other robot windows (with the Hardware Store's and Icon Factory's)
+- [x] F1–F5 window switching (see the Hardware Store)
 
 ## P6: Debugger (§13)
 

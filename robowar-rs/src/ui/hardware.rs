@@ -11,6 +11,7 @@ use gtk4 as gtk;
 
 use crate::arena::hardware::{self, BULLETS, DAMAGE, ENERGY, PROCESSOR, SHIELD, TURRETS};
 use crate::arena::robot::{Robot, RobotHardware};
+use crate::ui::stations::{self, Station, Switch};
 
 type Shared = Rc<RefCell<RobotHardware>>;
 /// Picks a weapon's 0/1 field out of the hardware.
@@ -22,6 +23,7 @@ pub fn create_hardware_window(
     parent: &impl IsA<gtk::Window>,
     robot: &Robot,
     on_save: impl Fn(RobotHardware) + 'static,
+    switch: Switch,
 ) -> gtk::Window {
     let original = robot.hardware.clone();
     let mut start = original.clone();
@@ -202,6 +204,10 @@ pub fn create_hardware_window(
         }
     };
     let save_and_close = Rc::new(save_and_close);
+    {
+        let save = save_and_close.clone();
+        stations::add_station_keys(&window, Station::HardwareStore, switch, move || save());
+    }
     {
         let save = save_and_close.clone();
         ok.connect_clicked(move |_| save());

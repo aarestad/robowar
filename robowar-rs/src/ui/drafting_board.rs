@@ -16,6 +16,7 @@ use crate::config::Preferences;
 use crate::macros::{self, Beginner};
 use crate::text_search::{self, byte_offset, char_offset};
 use crate::ui::dialogs;
+use crate::ui::stations::{self, Station, Switch};
 
 /// The board's widgets and state, shared by its actions.
 struct Board {
@@ -630,6 +631,7 @@ pub fn create_drafting_board(
     prefs: Preferences,
     on_compile: impl Fn(&Robot) + 'static,
     on_prefs: impl Fn(&Preferences) + 'static,
+    switch: Switch,
 ) -> gtk::Window {
     let window = gtk::Window::builder()
         .title(format!("RoboWar 5 - Drafting Board: {}", robot.name))
@@ -652,6 +654,7 @@ pub fn create_drafting_board(
     let macros_menu_btn = gtk::MenuButton::builder().label("Macros").build();
     let beginners_menu_btn = gtk::MenuButton::builder().label("Beginners").build();
     let settings_menu_btn = gtk::MenuButton::builder().label("Robot Settings").build();
+    let view_menu_btn = gtk::MenuButton::builder().label("View").build();
     let compile_btn = gtk::Button::with_label("Compile");
     let compile_close_btn = gtk::Button::with_label("Compile & Close");
     let cancel_btn = gtk::Button::with_label("Cancel");
@@ -664,6 +667,7 @@ pub fn create_drafting_board(
         beginners_menu_btn.upcast_ref(),
         settings_menu_btn.upcast_ref(),
         options_menu_btn.upcast_ref(),
+        view_menu_btn.upcast_ref(),
         compile_btn.upcast_ref(),
         compile_close_btn.upcast_ref(),
         cancel_btn.upcast_ref(),
@@ -810,6 +814,15 @@ pub fn create_drafting_board(
     edit_menu_btn.set_menu_model(Some(&menu));
     options_menu_btn.set_menu_model(Some(&options));
     window.add_controller(shortcuts);
+    {
+        // Leaving saves the code, as closing the board does.
+        let window = window.clone();
+        let view_menu =
+            stations::add_station_keys(&board.window, Station::DraftingBoard, switch, move || {
+                window.close()
+            });
+        view_menu_btn.set_menu_model(Some(&view_menu));
+    }
 
     let on = |button: &gtk::Button, f: fn(&Board)| {
         let board = board.clone();

@@ -13,6 +13,7 @@ use crate::arena::robot::{Robot, RobotHardware, SLOTS};
 use crate::icon::{ICON_SIZE, Icon, decode_ico, encode_ico, icon_from_image};
 use crate::ui::arena_view::surface;
 use crate::ui::dialogs;
+use crate::ui::stations::{self, Station, Switch};
 
 type Icons = [Option<Vec<u8>>; SLOTS];
 
@@ -338,6 +339,7 @@ pub fn create_icon_factory(
     parent: &impl IsA<gtk::Window>,
     robot: &Robot,
     on_save: impl Fn(Icons, RobotHardware) + 'static,
+    switch: Switch,
 ) -> gtk::Window {
     let window = gtk::Window::builder()
         .title(format!("Icon Factory — {}", robot.name))
@@ -564,6 +566,12 @@ pub fn create_icon_factory(
         });
     }
     window.add_controller(keys);
+    {
+        let factory = factory.clone();
+        stations::add_station_keys(&window, Station::IconFactory, switch, move || {
+            factory.save_and_close()
+        });
+    }
 
     factory.select(0);
     window

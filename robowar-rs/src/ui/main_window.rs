@@ -23,6 +23,7 @@ use crate::ui::drafting_board::create_drafting_board;
 use crate::ui::hardware::create_hardware_window;
 use crate::ui::icon_factory::create_icon_factory;
 use crate::ui::recording_studio::create_recording_studio;
+use crate::ui::stations::{self, Station, Switch};
 use crate::ui::tutorial::create_tutorial_window;
 
 const ARENA_DRAW_SIZE: i32 = 450;
@@ -281,6 +282,8 @@ struct View {
     sounds_btn: gtk::Button,
     file: FileActions,
     debug: DebugActions,
+    /// The View menu's actions (F1–F5).
+    view_actions: gio::SimpleActionGroup,
     window: glib::WeakRef<gtk::ApplicationWindow>,
 }
 
@@ -426,6 +429,20 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     let file_btn = gtk::MenuButton::builder().label("File").build();
     let (file_actions, file_menu) = FileActions::new(&window, app);
     let (debug_actions, debug_menu) = DebugActions::new(&window, app);
+    // F2–F5 open the selected robot's stations (F1, the arena, is here).
+    let view_shared: Rc<RefCell<Option<Shared>>> = Rc::default();
+    let (view_actions, view_menu) = {
+        let view_shared = view_shared.clone();
+        stations::add_view_actions(&window, Some(Station::Arena), move |station| {
+            if let Some(shared) = view_shared.borrow().as_ref() {
+                open_station(shared, station);
+            }
+        })
+    };
+    let view_btn = gtk::MenuButton::builder()
+        .label("View")
+        .menu_model(&view_menu)
+        .build();
     let debug_btn = gtk::MenuButton::builder()
         .label("Debug")
         .menu_model(&debug_menu)
@@ -453,6 +470,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         hardware_btn.upcast_ref(),
         icons_btn.upcast_ref(),
         sounds_btn.upcast_ref(),
+        view_btn.upcast_ref(),
         edit_btn.upcast_ref(),
         debug_btn.upcast_ref(),
         about_btn.upcast_ref(),
@@ -556,6 +574,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         sounds_btn: sounds_btn.clone(),
         file: file_actions,
         debug: debug_actions,
+        view_actions,
         window: window.downgrade(),
     });
 
@@ -681,148 +700,21 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         });
     }
     connect_file_actions(&shared, &window);
+    *view_shared.borrow_mut() = Some(shared.clone());
     connect_debug_actions(&shared);
 
     let app_clone = app.clone();
     tutorial_btn.connect_clicked(move |_| {
         create_tutorial_window(&app_clone).present();
     });
-    {
+    for (button, station) in [
+        (&edit_btn, Station::DraftingBoard),
+        (&hardware_btn, Station::HardwareStore),
+        (&icons_btn, Station::IconFactory),
+        (&sounds_btn, Station::RecordingStudio),
+    ] {
         let shared = shared.clone();
-        let window = window.downgrade();
-        icons_btn.connect_clicked(move |_| {
-            let Some(window) = window.upgrade() else {
-                return;
-            };
-            let (i, robot) = {
-                let b = shared.0.borrow();
-                let Some(i) = b.roster.selected else { return };
-                (i, b.roster.entries[i].robot.clone())
-            };
-            // Modal, like the Hardware Store, so `i` stays valid.
-            let on_save_shared = shared.clone();
-            let parent = window.clone();
-            create_icon_factory(&window, &robot, move |icons, hardware| {
-                let saved = {
-                    let mut b = on_save_shared.0.borrow_mut();
-                    let saved = b.roster.store_icons(i, icons, hardware);
-                    b.rebuild_arena();
-                    saved
-                };
-                if let Err(e) = saved {
-                    show_error(&parent, "Could not save the robot", &e);
-                }
-                // The roster's thumbnails show the new standard icon.
-                rebuild_roster(&on_save_shared);
-                refresh(&on_save_shared);
-            })
-            .present();
-        });
-    }
-    {
-        let shared = shared.clone();
-        let window = window.downgrade();
-        sounds_btn.connect_clicked(move |_| {
-            let Some(window) = window.upgrade() else {
-                return;
-            };
-            let (i, robot) = {
-                let b = shared.0.borrow();
-                let Some(i) = b.roster.selected else { return };
-                (i, b.roster.entries[i].robot.clone())
-            };
-            // Modal, like the Hardware Store, so `i` stays valid.
-            let on_save_shared = shared.clone();
-            let parent = window.clone();
-            create_recording_studio(&window, &robot, move |sounds| {
-                let saved = {
-                    let mut b = on_save_shared.0.borrow_mut();
-                    let saved = b.roster.store_sounds(i, sounds);
-                    b.rebuild_arena();
-                    saved
-                };
-                if let Err(e) = saved {
-                    show_error(&parent, "Could not save the robot", &e);
-                }
-                refresh(&on_save_shared);
-            })
-            .present();
-        });
-    }
-    {
-        let shared = shared.clone();
-        let window = window.downgrade();
-        hardware_btn.connect_clicked(move |_| {
-            let Some(window) = window.upgrade() else {
-                return;
-            };
-            let (i, robot) = {
-                let b = shared.0.borrow();
-                let Some(i) = b.roster.selected else { return };
-                (i, b.roster.entries[i].robot.clone())
-            };
-            // Modal, like the Drafting Board, so `i` stays valid.
-            let on_save_shared = shared.clone();
-            let parent = window.clone();
-            create_hardware_window(&window, &robot, move |hardware| {
-                let saved = {
-                    let mut b = on_save_shared.0.borrow_mut();
-                    let saved = b.roster.store_hardware(i, hardware);
-                    b.rebuild_arena();
-                    saved
-                };
-                if let Err(e) = saved {
-                    show_error(&parent, "Could not save the robot", &e);
-                }
-                refresh(&on_save_shared);
-            })
-            .present();
-        });
-    }
-    {
-        let shared = shared.clone();
-        let window = window.downgrade();
-        edit_btn.connect_clicked(move |_| {
-            let Some(window) = window.upgrade() else {
-                return;
-            };
-            let (i, robot, prefs) = {
-                let b = shared.0.borrow();
-                let Some(i) = b.roster.selected else { return };
-                (i, b.roster.entries[i].robot.clone(), b.prefs.clone())
-            };
-            // The board is modal, so the roster can't change under it and
-            // `i` still names this robot when a compile comes back.
-            let on_compile_shared = shared.clone();
-            let on_prefs_shared = shared.clone();
-            let parent = window.clone();
-            let on_prefs = move |prefs: &Preferences| {
-                let mut b = on_prefs_shared.0.borrow_mut();
-                b.prefs = prefs.clone();
-                b.save_preferences();
-            };
-            create_drafting_board(
-                &window,
-                robot,
-                prefs,
-                move |compiled| {
-                    // As in VB, compiling or closing the board saves the robot
-                    // file.
-                    let saved = {
-                        let mut b = on_compile_shared.0.borrow_mut();
-                        let saved = b.roster.store_compiled(i, compiled.clone());
-                        b.rebuild_arena();
-                        saved
-                    };
-                    if let Err(e) = saved {
-                        show_error(&parent, "Could not save the robot", &e);
-                    }
-                    refresh(&on_compile_shared);
-                },
-                on_prefs,
-            )
-            .present();
-        });
+        button.connect_clicked(move |_| open_station(&shared, station));
     }
     about_btn.connect_clicked(move |_| {
         create_about_window().present();
@@ -955,6 +847,15 @@ fn refresh(shared: &Shared) {
     view.hardware_btn.set_sensitive(selected);
     view.icons_btn.set_sensitive(selected);
     view.sounds_btn.set_sensitive(selected);
+    for station in &Station::ALL[1..] {
+        if let Some(action) = view
+            .view_actions
+            .lookup_action(station.action_name())
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_enabled(selected);
+        }
+    }
     view.debug.robot.set_enabled(b.roster.selected.is_some());
     view.debug.before_crash.set_enabled(idle && b.fought);
     let f = &view.file;
@@ -1619,4 +1520,82 @@ fn debug_before_crash(shared: &Shared) {
             play(&shared);
         },
     );
+}
+
+/// Opens one of the stations for the selected robot (the Edit Code,
+/// Hardware, Icons and Sounds buttons, and F2–F5). Each is modal, so the
+/// roster can't change under it and `i` still names the robot when its
+/// changes come back. Each can switch to another with F1–F5.
+fn open_station(shared: &Shared, station: Station) {
+    let (battle, view) = shared;
+    let Some(window) = view.window.upgrade() else {
+        return;
+    };
+    let (i, robot, prefs) = {
+        let b = battle.borrow();
+        let Some(i) = b.roster.selected.filter(|_| !b.arena.running) else {
+            return;
+        };
+        (i, b.roster.entries[i].robot.clone(), b.prefs.clone())
+    };
+    let switch: Switch = {
+        let shared = shared.clone();
+        Rc::new(move |station| open_station(&shared, station))
+    };
+    let parent = window.clone();
+    let done = shared.clone();
+    // Stores a station's changes with `store`, then saves the robot file.
+    let store = move |store: &dyn Fn(&mut Roster) -> std::io::Result<bool>| {
+        let saved = {
+            let mut b = done.0.borrow_mut();
+            let saved = store(&mut b.roster);
+            b.rebuild_arena();
+            saved
+        };
+        if let Err(e) = saved {
+            show_error(&parent, "Could not save the robot", &e);
+        }
+        // The roster's thumbnails show the robot's standard icon.
+        rebuild_roster(&done);
+        refresh(&done);
+    };
+    let station_window = match station {
+        Station::Arena => return,
+        Station::DraftingBoard => {
+            let prefs_shared = shared.clone();
+            let on_prefs = move |prefs: &Preferences| {
+                let mut b = prefs_shared.0.borrow_mut();
+                b.prefs = prefs.clone();
+                b.save_preferences();
+            };
+            // As in VB, compiling or closing the board saves the robot file.
+            create_drafting_board(
+                &window,
+                robot,
+                prefs,
+                move |compiled| store(&|r| r.store_compiled(i, compiled.clone())),
+                on_prefs,
+                switch,
+            )
+        }
+        Station::HardwareStore => create_hardware_window(
+            &window,
+            &robot,
+            move |hardware| store(&|r| r.store_hardware(i, hardware.clone())),
+            switch,
+        ),
+        Station::IconFactory => create_icon_factory(
+            &window,
+            &robot,
+            move |icons, hardware| store(&|r| r.store_icons(i, icons.clone(), hardware.clone())),
+            switch,
+        ),
+        Station::RecordingStudio => create_recording_studio(
+            &window,
+            &robot,
+            move |sounds| store(&|r| r.store_sounds(i, sounds.clone())),
+            switch,
+        ),
+    };
+    station_window.present();
 }
