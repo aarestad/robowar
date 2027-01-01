@@ -178,6 +178,7 @@ impl Board {
         };
         if prefs.auto_recompile
             && !robot.recompile_lock
+            && !robot.c_robot
             && let Ok(compiled) = compiler::compile_unchecked(&text)
         {
             robot.code = compiled.code;
@@ -296,6 +297,40 @@ impl Board {
 
     /// Count Instructions: how many instructions the selection compiles to,
     /// leaving out labels and the zero-time ICONx, SNDx, BEEP and DEBUG.
+    /// Recompile Lock: saved to the robot file at once, as in VB, without
+    /// the code being edited.
+    fn set_recompile_lock(&self, on: bool) {
+        self.robot.borrow_mut().recompile_lock = on;
+        (self.on_compile)(&self.robot.borrow());
+        self.status.set_text(if on {
+            "Recompile locked: the code can't be compiled"
+        } else {
+            "Recompile lock removed"
+        });
+    }
+
+    /// RoboTalk Robot / C Robot. Returns whether the robot is now a C
+    /// robot. RoboWar 5 turned C into RoboTalk with a separate library
+    /// (`roboc.dll`) that isn't available, so a robot can be switched back
+    /// to RoboTalk but not to C.
+    fn set_c_robot(&self, c: bool) -> bool {
+        if c {
+            if !self.robot.borrow().c_robot {
+                dialogs::show_message(
+                    &self.window,
+                    "C robots aren't supported",
+                    "RoboWar 5 compiled C robots with a separate translator (roboc.dll) \
+                     that isn't available, so robots here are written in RoboTalk.",
+                );
+            }
+        } else if self.robot.borrow().c_robot {
+            self.robot.borrow_mut().c_robot = false;
+            (self.on_compile)(&self.robot.borrow());
+            self.status.set_text("This is now a RoboTalk robot");
+        }
+        self.robot.borrow().c_robot
+    }
+
     /// Puts `code` in place of the selection, as one undoable edit. A space
     /// or line break is added where it would otherwise run into the text
     /// either side (VB's didn't, so `1 print drop` could merge with the
@@ -616,6 +651,7 @@ pub fn create_drafting_board(
     let options_menu_btn = gtk::MenuButton::builder().label("Options").build();
     let macros_menu_btn = gtk::MenuButton::builder().label("Macros").build();
     let beginners_menu_btn = gtk::MenuButton::builder().label("Beginners").build();
+    let settings_menu_btn = gtk::MenuButton::builder().label("Robot Settings").build();
     let compile_btn = gtk::Button::with_label("Compile");
     let compile_close_btn = gtk::Button::with_label("Compile & Close");
     let cancel_btn = gtk::Button::with_label("Cancel");
@@ -626,6 +662,7 @@ pub fn create_drafting_board(
         edit_menu_btn.upcast_ref::<gtk::Widget>(),
         macros_menu_btn.upcast_ref(),
         beginners_menu_btn.upcast_ref(),
+        settings_menu_btn.upcast_ref(),
         options_menu_btn.upcast_ref(),
         compile_btn.upcast_ref(),
         compile_close_btn.upcast_ref(),
@@ -764,8 +801,10 @@ pub fn create_drafting_board(
         options,
         macros: macros_menu,
         beginners,
+        robot_settings,
         shortcuts,
     } = edit_actions(&board);
+    settings_menu_btn.set_menu_model(Some(&robot_settings));
     macros_menu_btn.set_menu_model(Some(&macros_menu));
     beginners_menu_btn.set_menu_model(Some(&beginners));
     edit_menu_btn.set_menu_model(Some(&menu));
@@ -827,6 +866,7 @@ struct Menus {
     options: gio::Menu,
     macros: gio::Menu,
     beginners: gio::Menu,
+    robot_settings: gio::Menu,
     shortcuts: gtk::ShortcutController,
 }
 
@@ -1176,11 +1216,52 @@ fn edit_actions(board: &Rc<Board>) -> Menus {
     beginners.append_section(None, &about);
     beginners.append_section(None, &steps);
 
+    // Robot Settings: the language, and Recompile Lock.
+    let robot_settings = gio::Menu::new();
+    let language = gio::Menu::new();
+    {
+        let c = board.robot.borrow().c_robot;
+        let state = if c { "c" } else { "robotalk" };
+        let action = gio::SimpleAction::new_stateful(
+            "language",
+            Some(glib::VariantTy::STRING),
+            &state.to_variant(),
+        );
+        let board = board.clone();
+        action.connect_activate(move |action, choice| {
+            let want_c = choice.and_then(|v| v.get::<String>()).as_deref() == Some("c");
+            let is_c = board.set_c_robot(want_c);
+            action.set_state(&(if is_c { "c" } else { "robotalk" }).to_variant());
+        });
+        group.add_action(&action);
+        language.append(Some("RoboTalk Robot"), Some("board.language::robotalk"));
+        language.append(Some("C Robot"), Some("board.language::c"));
+    }
+    robot_settings.append_section(None, &language);
+    let lock = gio::Menu::new();
+    {
+        let locked = board.robot.borrow().recompile_lock;
+        let action = gio::SimpleAction::new_stateful("recompile-lock", None, &locked.to_variant());
+        let board = board.clone();
+        action.connect_activate(move |action, _| {
+            let on = !action
+                .state()
+                .and_then(|s| s.get::<bool>())
+                .unwrap_or(false);
+            action.set_state(&on.to_variant());
+            board.set_recompile_lock(on);
+        });
+        group.add_action(&action);
+        lock.append(Some("Recompile Lock"), Some("board.recompile-lock"));
+    }
+    robot_settings.append_section(None, &lock);
+
     Menus {
         edit: menu,
         options,
         macros: macros_menu,
         beginners,
+        robot_settings,
         shortcuts,
     }
 }
@@ -1241,6 +1322,13 @@ fn compile_into(buffer: &gtk::TextBuffer, robot: &mut Robot) -> Result<String, S
         .to_string();
     if robot.recompile_lock {
         return Err("This robot is recompile locked".into());
+    }
+    if robot.c_robot {
+        return Err(
+            "This is a C robot, which can't be compiled here (Robot Settings ▸ RoboTalk Robot \
+             makes it a RoboTalk robot)"
+                .into(),
+        );
     }
     match compiler::compile(&text) {
         Ok(compiled) => {

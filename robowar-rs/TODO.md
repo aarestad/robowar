@@ -162,7 +162,9 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 - [x] Syntax colouring, font settings, auto-compile, print with line numbers
   (Options menu; closing the board saves the code and cursor, compiling if
   Auto Compile is on, as VB's `SkrivKoden` does)
-- [ ] Robot Settings menu: RoboTalk / C Robot, Recompile Lock toggle
+- [x] Robot Settings menu: RoboTalk / C Robot, Recompile Lock toggle
+  (C robots can't be compiled: VB used `roboc.dll`, whose source isn't
+  available, so a C robot can only be switched back to RoboTalk)
 - [x] Macros menu (load from `resources/macros/`) and Beginners menu
   (the generators ask for their numbers in one dialog with a live preview)
 
