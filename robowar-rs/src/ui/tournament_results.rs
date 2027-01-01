@@ -20,7 +20,11 @@ pub fn create_tournament_results_window(
     saved: Result<PathBuf, String>,
 ) -> gtk::Window {
     let window = gtk::Window::builder()
-        .title("Tournament Results")
+        .title(if results.teams {
+            "Team Results"
+        } else {
+            "Tournament Results"
+        })
         .transient_for(parent)
         .modal(true)
         .resizable(false)
@@ -33,7 +37,11 @@ pub fn create_tournament_results_window(
     main_box.set_margin_start(18);
     main_box.set_margin_end(18);
 
-    let mut headings = vec!["", "Name", "Solo", "Group", "Total"];
+    let mut headings = if results.teams {
+        vec!["", "Team", "Score"]
+    } else {
+        vec!["", "Name", "Solo", "Group", "Total"]
+    };
     if results.has_circle() {
         headings.extend(["WC Solo", "WC Group", "Final"]);
     }
@@ -56,10 +64,11 @@ pub fn create_tournament_results_window(
         let mut cells = vec![
             format!("{}.", i + 1),
             names.get(s.entry).cloned().unwrap_or_default(),
-            s.solo.to_string(),
-            s.group.to_string(),
-            s.total.to_string(),
         ];
+        if !results.teams {
+            cells.extend([s.solo.to_string(), s.group.to_string()]);
+        }
+        cells.push(s.total.to_string());
         if let Some(c) = s.circle {
             cells.extend([
                 c.solo.to_string(),

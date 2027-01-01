@@ -16,6 +16,97 @@ use crate::arena::engine::Arena;
 use crate::arena::hardware::{self, Points};
 use crate::arena::rng::Rng;
 
+/// What a robot's team tag says (the first line of a master's code, as
+/// VB's team tournament read it): `#!!Master\First Servant\Second Servant\`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TeamTag {
+    NotMaster,
+    /// The servants' robot names; a missing second servant means the
+    /// first one twice, as in VB.
+    Master(String, String),
+    /// It starts `#!!Master` but names no servant.
+    Malformed,
+}
+
+/// VB's advice for a bad tag.
+pub const TEAM_TAG_HELP: &str = "The team tag should be the first line of the master robot, \
+    like this:\n    #!!Master\\Name of first Servant\\Name of second Servant\\";
+
+/// Reads a robot's team tag.
+pub fn team_tag(source: &str) -> TeamTag {
+    let first = source.lines().next().unwrap_or("");
+    let mut parts = first.split('\\');
+    if parts.next().map(str::trim) != Some("#!!Master") {
+        return TeamTag::NotMaster;
+    }
+    // Names are robot names; VB wanted them without `.RWR`.
+    let name = |s: &str| {
+        let s = s.trim();
+        let stem = s.len().checked_sub(4).filter(|&i| s.is_char_boundary(i));
+        match stem {
+            Some(i) if s[i..].eq_ignore_ascii_case(".rwr") => s[..i].to_string(),
+            _ => s.to_string(),
+        }
+    };
+    let first_servant = parts.next().map(name).unwrap_or_default();
+    if first_servant.is_empty() {
+        return TeamTag::Malformed;
+    }
+    let second = parts.next().map(name).filter(|s| !s.is_empty());
+    let second = second.unwrap_or_else(|| first_servant.clone());
+    TeamTag::Master(first_servant, second)
+}
+
+/// A team's robot files: the master, then its two servants.
+pub type TeamFiles = [std::path::PathBuf; 3];
+
+/// The teams in `dir`: every master robot with its servants' files
+/// (looked up by name, ignoring case). Masters whose servants are missing,
+/// or whose tags are bad, are described in the second list.
+pub fn find_teams(dir: &std::path::Path) -> (Vec<TeamFiles>, Vec<String>) {
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| crate::arena::is_robot_file(p))
+        .collect();
+    files.sort();
+    let stem = |p: &std::path::Path| {
+        p.file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let find = |name: &str| {
+        files
+            .iter()
+            .find(|p| stem(p).eq_ignore_ascii_case(name))
+            .cloned()
+    };
+    let (mut teams, mut problems) = (Vec::new(), Vec::new());
+    for master in &files {
+        let Ok(robot) = crate::arena::read_robot_file(master) else {
+            continue;
+        };
+        match team_tag(&robot.source) {
+            TeamTag::NotMaster => {}
+            TeamTag::Malformed => problems.push(format!(
+                "The master '{}' has a team tag that isn't correctly written.",
+                stem(master)
+            )),
+            TeamTag::Master(a, b) => match (find(&a), find(&b)) {
+                (Some(pa), Some(pb)) => teams.push([master.clone(), pa, pb]),
+                (pa, _) => problems.push(format!(
+                    "The master '{}' is missing its servant '{}'.",
+                    stem(master),
+                    if pa.is_none() { a } else { b }
+                )),
+            },
+        }
+    }
+    (teams, problems)
+}
+
 /// Robots in a group round (and in the Winners' Circle).
 pub const GROUP_SIZE: usize = 6;
 /// Battles each group of six fights.
@@ -68,6 +159,17 @@ impl Settings {
         }
     }
 
+    /// Why a team tournament of `teams` teams can't run.
+    pub fn check_teams(&self, teams: usize) -> Result<(), &'static str> {
+        if self.duels == 0 {
+            Err("You need at least 1 round between each pair of teams to run a team tournament.")
+        } else if teams < 2 {
+            Err("You need to choose at least 2 teams to run a tournament.")
+        } else {
+            Ok(())
+        }
+    }
+
     /// Whether the Winners' Circle can run: it takes the top six of at
     /// least seven.
     pub fn circle_possible(n: usize) -> bool {
@@ -95,24 +197,32 @@ pub enum Class {
     Mortal,
     Titan,
     LittleLeague,
+    /// Teams of a master and two servants (see `find_teams`).
+    Team,
     AustralianRules,
     Custom,
 }
 
 impl Class {
-    pub const ALL: [Class; 5] = [
+    pub const ALL: [Class; 6] = [
         Class::Mortal,
         Class::Titan,
         Class::LittleLeague,
+        Class::Team,
         Class::AustralianRules,
         Class::Custom,
     ];
+
+    /// Hardware points allowed each servant in a team tournament (masters
+    /// get the class limit, 12).
+    pub const SERVANT_LIMIT: u32 = 9;
 
     pub fn label(self) -> &'static str {
         match self {
             Class::Mortal => "Mortal",
             Class::Titan => "Titan",
             Class::LittleLeague => "Little League",
+            Class::Team => "Team",
             Class::AustralianRules => "\"Australian Rules\"",
             Class::Custom => "Custom",
         }
@@ -125,6 +235,7 @@ impl Class {
             Class::Mortal => Some((Some(9), true)),
             Class::Titan => Some((Some(23), false)),
             Class::LittleLeague => Some((Some(2), true)),
+            Class::Team => Some((Some(12), false)),
             Class::AustralianRules => Some((None, true)),
             Class::Custom => None,
         }
@@ -257,6 +368,8 @@ pub enum Stage {
     Groups,
     CircleDuels,
     CircleGroup,
+    /// Two teams of three (master and two servants).
+    Teams,
 }
 
 /// Some battles between the same robots, who keep their HISTORY from one to
@@ -298,6 +411,10 @@ impl Match {
             Stage::CircleGroup => {
                 format!("Winners' Circle Group - Battle {round} of {}", self.battles)
             }
+            Stage::Teams => format!(
+                "Team {} vs Team {} - Duel {round} of {}",
+                self.ranks.0, self.ranks.1, self.battles
+            ),
         }
     }
 }
@@ -323,6 +440,9 @@ pub struct CircleScore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Results {
     pub settings: Settings,
+    /// A team tournament: each standing is a team (named by its master),
+    /// and only `total` counts.
+    pub teams: bool,
     pub standings: Vec<Standing>,
 }
 
@@ -344,6 +464,14 @@ impl Results {
 
     /// The table VB showed and saved: tab-separated, one robot a line.
     pub fn table(&self, names: &[String]) -> String {
+        if self.teams {
+            let mut text = String::from("Team\t\t\t\tScore");
+            for s in &self.standings {
+                let name = names.get(s.entry).map_or("", String::as_str);
+                text.push_str(&format!("\n{}\t\t{}", pad_name(name), s.total));
+            }
+            return text;
+        }
         let mut text = String::from("Name\t\t\tSolo\tGroup\tTotal");
         if self.has_circle() {
             text.push_str("\tWC Solo\tWC Group\tFinal");
@@ -370,10 +498,16 @@ impl Results {
         let table = self
             .table(names)
             .replacen("Name\t\t\t", &format!("Name{}", "\t".repeat(5)), 1);
+        let rounds = if self.teams {
+            format!("Rounds {}", self.settings.duels)
+        } else {
+            format!(
+                "Duels {} - Groups {}",
+                self.settings.duels, self.settings.groups
+            )
+        };
         format!(
-            "{table}\n\n\n********\n\nTournament completed {completed}\nCompleted in {minutes:.1} minutes\nDuels {} - Groups {}\n{}\nRoboWar Version {}\n",
-            self.settings.duels,
-            self.settings.groups,
+            "{table}\n\n\n********\n\nTournament completed {completed}\nCompleted in {minutes:.1} minutes\n{rounds}\n{}\nRoboWar Version {}\n",
             self.settings.scoring_caption(),
             env!("CARGO_PKG_VERSION"),
         )
@@ -395,9 +529,37 @@ pub struct Tournament {
     circle: Vec<usize>,
     circle_solo: Vec<i64>,
     circle_group: Vec<i64>,
+    /// For a team tournament: each team's score (and `n` counts teams).
+    team_scores: Option<Vec<i64>>,
 }
 
 impl Tournament {
+    /// A team tournament between `teams` teams of three: every team fights
+    /// every other `settings.duels` times (VB's `InizTeamTournament`).
+    /// Team `t` is entries `3t` (the master), `3t + 1` and `3t + 2`.
+    pub fn new_teams(teams: usize, settings: Settings) -> Self {
+        let mut t = Self::new(0, settings, &mut Rng::new(0));
+        t.n = teams;
+        let pairs = (teams * teams.saturating_sub(1) / 2) as u32;
+        let mut number = 0;
+        for a in 0..teams {
+            for b in a + 1..teams {
+                let robots = (0..3).map(|k| 3 * a + k).chain((0..3).map(|k| 3 * b + k));
+                t.queue.push_back(Match {
+                    stage: Stage::Teams,
+                    robots: robots.collect(),
+                    battles: t.settings.duels,
+                    number,
+                    of: pairs,
+                    ranks: (a + 1, b + 1),
+                });
+                number += 1;
+            }
+        }
+        t.team_scores = Some(vec![0; teams]);
+        t
+    }
+
     /// A tournament of `n` robots. Group rounds are drawn from `rng`.
     pub fn new(n: usize, settings: Settings, rng: &mut Rng) -> Self {
         let mut queue = VecDeque::new();
@@ -451,6 +613,7 @@ impl Tournament {
             circle: Vec::new(),
             circle_solo: vec![0; GROUP_SIZE],
             circle_group: vec![0; GROUP_SIZE],
+            team_scores: None,
         }
     }
 
@@ -459,13 +622,18 @@ impl Tournament {
     }
 
     fn circle_runs(&self) -> bool {
-        self.settings.winners_circle && Settings::circle_possible(self.n)
+        self.team_scores.is_none()
+            && self.settings.winners_circle
+            && Settings::circle_possible(self.n)
     }
 
     /// How many battles the whole tournament fights.
     pub fn total_battles(&self) -> u64 {
         let n = self.n as u64;
         let s = &self.settings;
+        if self.team_scores.is_some() {
+            return n * n.saturating_sub(1) / 2 * u64::from(s.duels);
+        }
         let mut total = n * n.saturating_sub(1) / 2 * u64::from(s.duels);
         if n >= GROUP_SIZE as u64 {
             total += n * u64::from(s.groups) * u64::from(GROUP_BATTLES);
@@ -532,6 +700,19 @@ impl Tournament {
         let Some(m) = self.current.take() else {
             return;
         };
+        if let (Stage::Teams, Some(teams)) = (m.stage, self.team_scores.as_mut()) {
+            // VB set each team's score to this pairing's, so only its last
+            // counted; here every pairing adds up.
+            let (a, b) = (m.ranks.0 - 1, m.ranks.1 - 1);
+            let sum = |r: std::ops::Range<usize>| -> i64 {
+                scores
+                    .get(r)
+                    .map_or(0, |s| s.iter().map(|&v| i64::from(v)).sum())
+            };
+            teams[a] += sum(0..3);
+            teams[b] += sum(3..6);
+            return;
+        }
         for (k, (&entry, &score)) in m.robots.iter().zip(scores).enumerate() {
             let score = i64::from(score);
             match m.stage {
@@ -545,6 +726,7 @@ impl Tournament {
                     self.circle_solo[rank - 1] += score;
                 }
                 Stage::CircleGroup => self.circle_group[k] += score,
+                Stage::Teams => {}
             }
         }
     }
@@ -587,6 +769,25 @@ impl Tournament {
 
     /// The results so far (complete once `next_match` has returned `None`).
     pub fn results(&self) -> Results {
+        if let Some(teams) = &self.team_scores {
+            let mut standings: Vec<Standing> = teams
+                .iter()
+                .enumerate()
+                .map(|(entry, &score)| Standing {
+                    entry,
+                    solo: score,
+                    group: 0,
+                    total: score,
+                    circle: None,
+                })
+                .collect();
+            standings.sort_by_key(|s| std::cmp::Reverse(s.total));
+            return Results {
+                settings: self.settings.clone(),
+                teams: true,
+                standings,
+            };
+        }
         let mut standings = self.main_standings();
         if self.circle_planned && !self.circle.is_empty() {
             let n1 = self.n as i64 - 1;
@@ -621,6 +822,7 @@ impl Tournament {
         }
         Results {
             settings: self.settings.clone(),
+            teams: false,
             standings,
         }
     }
@@ -655,6 +857,17 @@ impl Runner {
     pub fn new(robots: Vec<Robot>, settings: Settings, seed: u32) -> Self {
         let mut rng = Rng::new(seed);
         let tournament = Tournament::new(robots.len(), settings, &mut rng);
+        Self::with(tournament, robots, rng)
+    }
+
+    /// A team tournament: `teams` are each a master and its two servants.
+    pub fn new_teams(teams: Vec<[Robot; 3]>, settings: Settings, seed: u32) -> Self {
+        let tournament = Tournament::new_teams(teams.len(), settings);
+        let robots = teams.into_iter().flatten().collect();
+        Self::with(tournament, robots, Rng::new(seed))
+    }
+
+    fn with(tournament: Tournament, robots: Vec<Robot>, rng: Rng) -> Self {
         let total = tournament.total_battles();
         Self {
             tournament,
@@ -671,6 +884,17 @@ impl Runner {
         &self.robots
     }
 
+    /// The names the results use: each robot's, or in a team tournament
+    /// each team's master's.
+    pub fn entry_names(&self) -> Vec<String> {
+        let names = self.robots.iter().map(|r| r.name.clone());
+        if self.tournament.team_scores.is_some() {
+            names.step_by(3).collect()
+        } else {
+            names.collect()
+        }
+    }
+
     /// The arena of the battle being fought, if any.
     pub fn arena(&self) -> Option<&Arena> {
         self.current.as_ref().map(|(_, a, _)| a)
@@ -679,8 +903,12 @@ impl Runner {
     fn arena_for(&self, m: &Match) -> Arena {
         let s = self.tournament.settings();
         let mut arena = Arena::new();
-        for &entry in &m.robots {
+        for (k, &entry) in m.robots.iter().enumerate() {
             arena.add_robot(&self.robots[entry]);
+            if m.stage == Stage::Teams {
+                // The first team's three on team 1, the other's on team 2.
+                arena.robots[k].team = if k < 3 { 1 } else { 2 };
+            }
         }
         // VB turned the 1500-chronon limit on for tournaments.
         arena.chronon_limit = true;
@@ -831,7 +1059,7 @@ mod tests {
     fn the_winners_circle_reranks_the_top_six() {
         // Robot 6 does worst in the main rounds but best in the circle.
         let score = |e: usize, stage: Stage| match stage {
-            Stage::Duels | Stage::Groups => 10 - e as i32,
+            Stage::Duels | Stage::Groups | Stage::Teams => 10 - e as i32,
             Stage::CircleDuels | Stage::CircleGroup => e as i32 * 10,
         };
         let (matches, results) = play(8, settings(3, 1, true), score);
@@ -953,6 +1181,147 @@ mod tests {
         let text = results.file_text(&names, "1/1/2027, 12:00:00", 0.1);
         assert!(text.starts_with("Name\t\t\t\t\tSolo\tGroup\tTotal\nIdle "));
         assert!(text.contains("Duels 2 - Groups 0\nScoring: Standard\nRoboWar Version "));
+    }
+
+    #[test]
+    fn team_tags_are_read_like_vbs() {
+        assert_eq!(
+            team_tag("#!!Master\\Left\\Right\\\nmain: jump"),
+            TeamTag::Master("Left".into(), "Right".into())
+        );
+        // No second servant: the first one twice.
+        assert_eq!(
+            team_tag("#!!Master\\Twin\\\\\n"),
+            TeamTag::Master("Twin".into(), "Twin".into())
+        );
+        assert_eq!(
+            team_tag("#!!Master\\A.RWR\\B\n"),
+            TeamTag::Master("A".into(), "B".into())
+        );
+        assert_eq!(team_tag("#!!Master\\\\\n"), TeamTag::Malformed);
+        assert_eq!(team_tag("#!Master\\A\\B\\\n"), TeamTag::NotMaster);
+        assert_eq!(team_tag("main: jump"), TeamTag::NotMaster);
+    }
+
+    /// Robots that idle, or crash at once, with `source` as their code.
+    fn bot(name: &str, idle: bool, source: &str) -> Robot {
+        use crate::arena::vm::Instruction;
+        let mut code = if idle {
+            vec![
+                Instruction::Sync.to_magic(),
+                0,
+                Instruction::Jump.to_magic(),
+            ]
+        } else {
+            vec![1, 0, Instruction::Division.to_magic()]
+        };
+        // Compiled code always ends with END; robot files insist on it.
+        code.push(Instruction::End.to_magic());
+        Robot {
+            name: name.into(),
+            code,
+            source: source.into(),
+            ..Robot::default()
+        }
+    }
+
+    #[test]
+    fn teams_are_found_in_a_folder() {
+        let dir = std::env::temp_dir().join(format!("robowar-teams-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let save = |name: &str, source: &str| {
+            crate::arena::save_robot_file(
+                &dir.join(format!("{name}.RWR")),
+                &bot(name, true, source),
+            )
+            .unwrap();
+        };
+        save("Alpha", "#!!Master\\alpha one\\Alpha Two\\\n");
+        save("Alpha One", "");
+        save("Alpha Two", "");
+        save("Beta", "#!!Master\\Beta One\\\n");
+        save("Beta One", "");
+        save("Gamma", "#!!Master\\Nobody\\\n");
+        let (teams, problems) = find_teams(&dir);
+        let names: Vec<Vec<String>> = teams
+            .iter()
+            .map(|t| {
+                t.iter()
+                    .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                vec!["Alpha", "Alpha One", "Alpha Two"],
+                vec!["Beta", "Beta One", "Beta One"],
+            ]
+        );
+        assert_eq!(
+            problems,
+            vec!["The master 'Gamma' is missing its servant 'Nobody'."]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_team_fights_every_other_and_scores_add_up() {
+        let mut t = Tournament::new_teams(3, settings(2, 6, true));
+        let mut matches = Vec::new();
+        while let Some(m) = t.next_match() {
+            // Each robot scores its team number.
+            let scores: Vec<i32> = m.robots.iter().map(|&e| (e / 3) as i32 + 1).collect();
+            t.record(&scores);
+            matches.push(m);
+        }
+        let teams: Vec<(usize, usize)> = matches.iter().map(|m| m.ranks).collect();
+        assert_eq!(teams, vec![(1, 2), (1, 3), (2, 3)]);
+        assert_eq!(matches[0].robots, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(matches[2].label(1), "Team 2 vs Team 3 - Duel 1 of 2");
+        assert!(matches.iter().all(|m| m.battles == 2));
+        assert_eq!(t.total_battles(), 6);
+        let results = t.results();
+        assert!(results.teams && !results.has_circle());
+        // Team 3 scored 3 per robot in each of its two pairings.
+        let totals: Vec<(usize, i64)> = results
+            .standings
+            .iter()
+            .map(|s| (s.entry, s.total))
+            .collect();
+        assert_eq!(totals, vec![(2, 18), (1, 12), (0, 6)]);
+        let names = vec!["A".to_string(), "B".into(), "C".into()];
+        assert!(results.table(&names).starts_with("Team\t\t\t\tScore\nC "));
+        assert!(
+            results
+                .file_text(&names, "now", 1.0)
+                .contains("\nRounds 2\nScoring: Standard\n")
+        );
+        assert!(settings(0, 0, false).check_teams(3).is_err());
+        assert!(settings(1, 0, false).check_teams(1).is_err());
+        assert!(settings(1, 0, false).check_teams(2).is_ok());
+    }
+
+    #[test]
+    fn a_team_runner_puts_each_side_on_its_own_team() {
+        let team = |name: &str, idle: bool| {
+            [
+                bot(name, idle, ""),
+                bot("s1", idle, ""),
+                bot("s2", idle, ""),
+            ]
+        };
+        let mut runner = Runner::new_teams(
+            vec![team("Crashers", false), team("Idlers", true)],
+            settings(2, 0, false),
+            3,
+        );
+        assert_eq!(runner.entry_names(), vec!["Crashers", "Idlers"]);
+        let results = runner.run();
+        assert_eq!(results.standings[0].entry, 1);
+        assert!(results.standings[0].total > 0);
+        assert_eq!(results.standings[1].total, 0);
     }
 
     #[test]

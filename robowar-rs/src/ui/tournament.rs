@@ -14,7 +14,9 @@ use gtk4 as gtk;
 
 use crate::arena::hardware::{self, Points};
 use crate::arena::robot::{Robot, is_robot_file, read_robot_file};
-use crate::tournament::{Class, Rules, Runner, Settings, Status};
+use crate::tournament::{
+    Class, Rules, Runner, Settings, Status, TEAM_TAG_HELP, TeamFiles, find_teams,
+};
 use crate::ui::dialogs;
 use crate::ui::tournament_results::create_tournament_results_window;
 
@@ -41,6 +43,15 @@ struct Window {
     count: gtk::Label,
     classes: Vec<(Class, gtk::CheckButton)>,
     limit: gtk::SpinButton,
+    limit_label: gtk::Label,
+    /// Team tournaments: the servants' limit, and the options that don't
+    /// apply to teams (hidden then, as in VB).
+    servant_row: gtk::Box,
+    servant_limit: gtk::SpinButton,
+    not_for_teams: Vec<gtk::Widget>,
+    add_btn: gtk::Button,
+    /// Whether the entries are teams of three (master, servant, servant).
+    team_mode: Cell<bool>,
     no_limit: gtk::CheckButton,
     drones: gtk::CheckButton,
     lasers: gtk::CheckButton,
@@ -63,9 +74,16 @@ struct Window {
 }
 
 impl Window {
-    fn rules(&self) -> Rules {
+    /// The rules for robots, or in a team tournament for masters or
+    /// servants.
+    fn rules(&self, servant: bool) -> Rules {
+        let limit = if servant {
+            &self.servant_limit
+        } else {
+            &self.limit
+        };
         Rules {
-            hardware_limit: (!self.no_limit.is_active()).then(|| self.limit.value() as u32),
+            hardware_limit: (!self.no_limit.is_active()).then(|| limit.value() as u32),
             drones: self.drones.is_active(),
             lasers: self.lasers.is_active(),
         }
@@ -83,9 +101,14 @@ impl Window {
     }
 
     /// Shows `rules` in the options (after a fix chosen when adding).
-    fn set_rules(&self, rules: Rules) {
+    fn set_rules(&self, rules: Rules, servant: bool) {
         if let Some(limit) = rules.hardware_limit {
-            self.limit.set_value(f64::from(limit));
+            let spin = if servant {
+                &self.servant_limit
+            } else {
+                &self.limit
+            };
+            spin.set_value(f64::from(limit));
         }
         self.no_limit.set_active(rules.hardware_limit.is_none());
         self.drones.set_active(rules.drones);
@@ -108,13 +131,37 @@ impl Window {
         if circle {
             self.circle.set_active(true);
         }
+        if class == Class::Team {
+            self.servant_limit
+                .set_value(f64::from(Class::SERVANT_LIMIT));
+        }
         self.presetting.set(false);
         self.limit.set_sensitive(!self.no_limit.is_active());
+    }
+
+    /// Team and the other classes enter different things: switching
+    /// between them empties the list (VB did on choosing Team).
+    fn set_team_mode(&self, on: bool) {
+        self.servant_row.set_visible(on);
+        for w in &self.not_for_teams {
+            w.set_visible(!on);
+        }
+        self.add_btn.set_sensitive(!on);
+        self.limit_label.set_text(if on {
+            "Allowed Hardware Points for Masters"
+        } else {
+            "Allowed Hardware Points"
+        });
+        if self.team_mode.replace(on) != on {
+            self.entries.borrow_mut().clear();
+            self.refresh_list();
+        }
     }
 
     /// Any option changed by hand makes the class Custom, as in VB.
     fn option_changed(&self) {
         self.limit.set_sensitive(!self.no_limit.is_active());
+        self.servant_limit.set_sensitive(!self.no_limit.is_active());
         if self.presetting.get() {
             return;
         }
@@ -126,6 +173,30 @@ impl Window {
     fn refresh_list(&self) {
         while let Some(row) = self.list.first_child() {
             self.list.remove(&row);
+        }
+        if self.team_mode.get() {
+            for (t, team) in self.entries.borrow().chunks(3).enumerate() {
+                let names: Vec<&str> = team.iter().map(|e| e.robot.name.as_str()).collect();
+                let label = gtk::Label::new(Some(&format!(
+                    "Team {}: {}    with {} and {}",
+                    t + 1,
+                    names[0],
+                    names.get(1).unwrap_or(&""),
+                    names.get(2).unwrap_or(&"")
+                )));
+                label.set_halign(gtk::Align::Start);
+                label.set_tooltip_text(team[0].path.to_str());
+                label.set_margin_start(6);
+                label.set_margin_end(6);
+                self.list.append(&label);
+            }
+            let n = self.entries.borrow().len() / 3;
+            self.count.set_text(&format!(
+                "{n} team{} entered",
+                if n == 1 { "" } else { "s" }
+            ));
+            self.run.set_sensitive(n >= 2);
+            return;
         }
         for e in self.entries.borrow().iter() {
             let points = hardware::points(&e.robot.hardware);
@@ -175,7 +246,7 @@ impl Window {
                 return;
             }
         };
-        let rules = self.rules();
+        let rules = self.rules(false);
         let Some(breach) = rules.check(&robot) else {
             self.entries.borrow_mut().push(Entry { robot, path });
             self.add_paths(paths);
@@ -205,12 +276,85 @@ impl Window {
                     Ok(1) => me.entries.borrow_mut().push(Entry { robot, path }),
                     Ok(2) => {
                         // Change the rules, then check this robot again.
-                        me.set_rules(fixed);
+                        me.set_rules(fixed, false);
                         paths.push_front(path);
                     }
                     _ => {}
                 }
                 me.add_paths(paths);
+            },
+        );
+    }
+
+    /// Adds teams one member at a time, asking about each that breaks the
+    /// rules (masters and servants have their own limits). A team goes in
+    /// only if all three do; `pending` holds the members accepted so far.
+    fn add_teams(self: &Rc<Self>, mut teams: VecDeque<TeamFiles>, mut pending: Vec<Entry>) {
+        if pending.len() == 3 {
+            self.entries.borrow_mut().append(&mut pending);
+            teams.pop_front();
+        }
+        let Some(team) = teams.front().cloned() else {
+            self.refresh_list();
+            return;
+        };
+        let servant = !pending.is_empty();
+        let path = team[pending.len()].clone();
+        let robot = match read_robot_file(&path) {
+            Ok(robot) => robot,
+            Err(e) => {
+                dialogs::show_message(
+                    &self.window,
+                    &format!(
+                        "{} seems to be broken, and cannot be loaded.",
+                        path.display()
+                    ),
+                    &e.to_string(),
+                );
+                teams.pop_front();
+                let me = self.clone();
+                glib::idle_add_local_once(move || me.add_teams(teams, Vec::new()));
+                return;
+            }
+        };
+        let rules = self.rules(servant);
+        let Some(breach) = rules.check(&robot) else {
+            pending.push(Entry { robot, path });
+            self.add_teams(teams, pending);
+            return;
+        };
+        let (fixed, fix_label) = rules.fix(breach);
+        let role = if servant { "servant" } else { "master" };
+        let dialog = gtk::AlertDialog::builder()
+            .message(format!(
+                "The {role} {} doesn't follow the chosen set of rules.",
+                robot.name
+            ))
+            .detail(format!(
+                "{}\nDo you want to allow it to compete in the tournament anyway? \
+                 Without it, its team can't enter.",
+                breach.message()
+            ))
+            .buttons(["Leave the Team Out", "Add Anyway", fix_label])
+            .cancel_button(0)
+            .default_button(1)
+            .modal(true)
+            .build();
+        let me = self.clone();
+        dialog.choose(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |answer| {
+                match answer {
+                    Ok(1) => pending.push(Entry { robot, path }),
+                    // Change the rules, then check this robot again.
+                    Ok(2) => me.set_rules(fixed, servant),
+                    _ => {
+                        teams.pop_front();
+                        pending.clear();
+                    }
+                }
+                me.add_teams(teams, pending);
             },
         );
     }
@@ -231,8 +375,27 @@ impl Window {
         );
     }
 
-    /// Adds every robot in a folder (VB's Add Directory).
+    /// Adds every robot in a folder (VB's Add Directory), or in a team
+    /// tournament every team whose master is there.
     fn add_folder_robots(self: &Rc<Self>, dir: &Path) {
+        if self.team_mode.get() {
+            let (teams, problems) = find_teams(dir);
+            if !problems.is_empty() {
+                dialogs::show_message(
+                    &self.window,
+                    "Some teams can't run",
+                    &format!("{}\n\n{TEAM_TAG_HELP}", problems.join("\n")),
+                );
+            } else if teams.is_empty() {
+                dialogs::show_message(
+                    &self.window,
+                    "No team masters there",
+                    &format!("{}\n\n{TEAM_TAG_HELP}", dir.display()),
+                );
+            }
+            self.add_teams(teams.into(), Vec::new());
+            return;
+        }
         let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
@@ -269,11 +432,14 @@ impl Window {
             return;
         };
         let i = row.index() as usize;
-        if i < self.entries.borrow().len() {
-            self.entries.borrow_mut().remove(i);
+        // A team goes as a whole.
+        let size = if self.team_mode.get() { 3 } else { 1 };
+        let start = i * size;
+        if start + size <= self.entries.borrow().len() {
+            self.entries.borrow_mut().drain(start..start + size);
         }
         self.refresh_list();
-        let n = self.entries.borrow().len();
+        let n = self.entries.borrow().len() / size;
         if n > 0 {
             self.list
                 .select_row(self.list.row_at_index(i.min(n - 1) as i32).as_ref());
@@ -313,6 +479,15 @@ impl Window {
     fn run(self: &Rc<Self>) {
         let n = self.entries.borrow().len();
         let settings = self.settings();
+        if self.team_mode.get() {
+            match settings.check_teams(n / 3) {
+                Ok(()) => self.run_checked_file(),
+                Err(message) => {
+                    dialogs::show_message(&self.window, "Can't run the tournament", message)
+                }
+            }
+            return;
+        }
         if let Err(message) = settings.check(n) {
             dialogs::show_message(&self.window, "Can't run the tournament", message);
             return;
@@ -362,7 +537,12 @@ impl Window {
             .map(|e| e.robot.clone())
             .collect();
         let seed = glib::random_int();
-        let runner = Runner::new(robots, self.settings(), seed);
+        let runner = if self.team_mode.get() {
+            let teams = robots.as_chunks::<3>().0.to_vec();
+            Runner::new_teams(teams, self.settings(), seed)
+        } else {
+            Runner::new(robots, self.settings(), seed)
+        };
         run_with_progress(&self.window, runner, self.results_path.borrow().clone());
     }
 }
@@ -418,7 +598,7 @@ pub fn run_with_progress(parent: &gtk::Window, runner: Runner, results_path: Pat
     window.set_child(Some(&main_box));
     window.present();
 
-    let names: Vec<String> = runner.robots().iter().map(|r| r.name.clone()).collect();
+    let names = runner.entry_names();
     let runner = Rc::new(RefCell::new(runner));
     let stopped = Rc::new(Cell::new(false));
     let started = Instant::now();
@@ -548,11 +728,21 @@ pub fn create_tournament_window(
     options_heading.set_margin_top(8);
     left.append(&options_heading);
     let limit_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    limit_row.append(&gtk::Label::new(Some("Allowed Hardware Points")));
+    let limit_label = gtk::Label::new(Some("Allowed Hardware Points"));
+    limit_row.append(&limit_label);
     let limit = gtk::SpinButton::with_range(0.0, 99.0, 1.0);
     limit.set_value(9.0);
     limit_row.append(&limit);
     left.append(&limit_row);
+    let servant_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    servant_row.append(&gtk::Label::new(Some(
+        "Allowed Hardware Points for Servants",
+    )));
+    let servant_limit = gtk::SpinButton::with_range(0.0, 99.0, 1.0);
+    servant_limit.set_value(f64::from(Class::SERVANT_LIMIT));
+    servant_row.append(&servant_limit);
+    servant_row.set_visible(false);
+    left.append(&servant_row);
     let check = |label: &str, on: bool| {
         let b = gtk::CheckButton::with_label(label);
         b.set_active(on);
@@ -585,6 +775,10 @@ pub fn create_tournament_window(
     let groups = spin_row(1, "Group Rounds - each robot fights in groups", 6.0);
     left.append(&rounds);
     columns.append(&left);
+    // Group rounds and the Winners' Circle aren't for teams.
+    let mut not_for_teams: Vec<gtk::Widget> =
+        (0..3).filter_map(|c| rounds.child_at(c, 1)).collect();
+    not_for_teams.push(circle.clone().upcast());
 
     // ---- Right: robots ----
     let right = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -647,6 +841,12 @@ pub fn create_tournament_window(
         count,
         classes,
         limit,
+        limit_label,
+        servant_row,
+        servant_limit,
+        not_for_teams,
+        add_btn: add.clone(),
+        team_mode: Cell::new(false),
         no_limit,
         drones,
         lasers,
@@ -671,6 +871,10 @@ pub fn create_tournament_window(
         button.connect_toggled(move |b| {
             if b.is_active() {
                 me.choose_class(class);
+                // Custom keeps whatever is entered, teams or robots.
+                if class != Class::Custom {
+                    me.set_team_mode(class == Class::Team);
+                }
             }
         });
     }
@@ -685,9 +889,9 @@ pub fn create_tournament_window(
         let me = w.clone();
         b.connect_toggled(move |_| me.option_changed());
     }
-    {
+    for spin in [&w.limit, &w.servant_limit] {
         let me = w.clone();
-        w.limit.connect_value_changed(move |_| me.option_changed());
+        spin.connect_value_changed(move |_| me.option_changed());
     }
     let on = |button: &gtk::Button, f: fn(&Rc<Window>)| {
         let me = w.clone();
