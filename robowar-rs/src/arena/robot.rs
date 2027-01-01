@@ -188,22 +188,29 @@ pub fn parse_robot(name: &str, bytes: &[u8]) -> std::io::Result<Robot> {
     };
 
     let len = bytes.len();
-    let mut sound_starts = [0usize; SLOTS];
-    let mut icon_starts = [0usize; SLOTS];
+    // Positions are read as stored and checked only when used: VB read an
+    // icon or sound only if its "present" flag was set, so the positions of
+    // empty slots can hold anything (the tutorial's Nearest Wall has 3408
+    // in a 1296-byte file).
+    let mut sound_starts = [0i32; SLOTS];
+    let mut icon_starts = [0i32; SLOTS];
     for c in 0..SLOTS {
-        sound_starts[c] = vb_position(i32_at(bytes, SOUND_STARTS + 4 * c)?, len, "sound")?;
-        icon_starts[c] = vb_position(i32_at(bytes, ICON_STARTS + 4 * c)?, len, "icon")?;
+        sound_starts[c] = i32_at(bytes, SOUND_STARTS + 4 * c)?;
+        icon_starts[c] = i32_at(bytes, ICON_STARTS + 4 * c)?;
     }
-    let code_start = vb_position(i32_at(bytes, CODE_START)?, len, "machine code")?;
+    let code_start_raw = i32_at(bytes, CODE_START)?;
+    let code_start = vb_position(code_start_raw, len, "machine code")?;
     let source_start = vb_position(i32_at(bytes, SOURCE_START)?, len, "source")?;
 
     // Each blob runs to the start of the next one: sounds 0-9, icons 0-9,
     // machine code, then source text (see RoboWar 5's Convert writer).
     let blob =
-        |present: u8, start: usize, end: usize, what: &str| -> std::io::Result<Option<Vec<u8>>> {
+        |present: u8, start: i32, end: i32, what: &str| -> std::io::Result<Option<Vec<u8>>> {
             if present == 0 {
                 return Ok(None);
             }
+            let start = vb_position(start, len, what)?;
+            let end = vb_position(end, len, what)?;
             Ok(Some(slice(bytes, start, end, what)?.to_vec()))
         };
     let mut sounds: [Option<Vec<u8>>; SLOTS] = Default::default();
@@ -217,7 +224,7 @@ pub fn parse_robot(name: &str, bytes: &[u8]) -> std::io::Result<Robot> {
         let icon_end = if c + 1 < SLOTS {
             icon_starts[c + 1]
         } else {
-            code_start
+            code_start_raw
         };
         sounds[c] = blob(
             header[SOUNDS_PRESENT + c],
@@ -576,5 +583,25 @@ mod tests {
         let mut robot = sample_robot();
         robot.code = vec![1, 2, 3];
         assert!(parse_robot("x", &robot_to_bytes(&robot)).is_err());
+    }
+
+    #[test]
+    fn positions_of_empty_slots_are_ignored() {
+        // RoboWar 5 only read an icon whose "present" flag was set, so an
+        // empty slot's position can be anything (the tutorial's Nearest
+        // Wall has one past the end of its file).
+        let robot = Robot {
+            code: vec![END],
+            ..Robot::default()
+        };
+        let mut bytes = robot_to_bytes(&robot);
+        assert_eq!(bytes[ICONS_PRESENT + 1], 0);
+        let stray = (bytes.len() as i32 + 2000).to_le_bytes();
+        bytes[ICON_STARTS + 4..ICON_STARTS + 8].copy_from_slice(&stray);
+        let loaded = parse_robot("Stray", &bytes).unwrap();
+        assert!(loaded.icons.iter().all(Option::is_none));
+        // A present icon with such a position is still an error.
+        bytes[ICONS_PRESENT + 1] = 1;
+        assert!(parse_robot("Stray", &bytes).is_err());
     }
 }
