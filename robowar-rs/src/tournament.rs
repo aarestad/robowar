@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::arena::Robot;
-use crate::arena::engine::Arena;
+use crate::arena::engine::{Arena, LogKiller, LogLine};
 use crate::arena::hardware::{self, Points};
 use crate::arena::rng::Rng;
 
@@ -998,6 +998,48 @@ impl Plan for Tournament {
     }
 }
 
+/// VB's `TFixTabs3`: names padded to 25 characters, or cut to 23 and
+/// two spaces.
+fn log_name(name: &str) -> String {
+    let len = name.chars().count();
+    if len < 25 {
+        format!("{name}{}", " ".repeat(25 - len))
+    } else {
+        format!("{}  ", name.chars().take(23).collect::<String>())
+    }
+}
+
+/// The tournament log (VB's `ProcessLog`): every battle, robot by robot,
+/// with who killed it and when, and its kill and survival points.
+pub fn log_text(battles: &[Vec<LogLine>]) -> String {
+    let mut text =
+        String::from("Name\t\t\t\t Killer\t\t\t\tDeath Time\tKill Points\tSurvival Points\n");
+    for battle in battles {
+        for line in battle {
+            let (killer, time) = match &line.death {
+                None => ("-\t\t\t\t".to_string(), "-".to_string()),
+                Some((chronon, killer)) => (
+                    match killer {
+                        LogKiller::Robot(name) => log_name(name),
+                        LogKiller::Overloaded => "Overloaded\t\t\t".into(),
+                        LogKiller::Bugged => "Bugged\t\t\t".into(),
+                        LogKiller::NoCredit => "Collision/Suicide\t".into(),
+                    },
+                    chronon.to_string(),
+                ),
+            };
+            text.push_str(&format!(
+                "{}{killer}\t{time}\t\t{}\t\t{}\n",
+                log_name(&line.name),
+                line.kills,
+                line.survival
+            ));
+        }
+        text.push('\n');
+    }
+    text
+}
+
 /// What a `Runner` is doing.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status<R = Results> {
@@ -1020,6 +1062,8 @@ pub struct Runner<P: Plan = Tournament> {
     battles_done: u64,
     total: u64,
     label: String,
+    /// Each finished battle's log lines, when keeping a log.
+    log: Option<Vec<Vec<LogLine>>>,
 }
 
 impl Runner<Tournament> {
@@ -1050,7 +1094,19 @@ impl<P: Plan> Runner<P> {
             battles_done: 0,
             total,
             label: String::new(),
+            log: None,
         }
+    }
+
+    /// Keeps a log of every battle (VB's Print Log), for `log`.
+    pub fn keep_log(mut self) -> Self {
+        self.log = Some(Vec::new());
+        self
+    }
+
+    /// The battles logged so far, if keeping a log.
+    pub fn log(&self) -> Option<&[Vec<LogLine>]> {
+        self.log.as_deref()
     }
 
     pub fn robots(&self) -> &[Robot] {
@@ -1103,6 +1159,9 @@ impl<P: Plan> Runner<P> {
             if !arena.running {
                 if *started > 0 {
                     self.battles_done += 1;
+                    if let Some(log) = &mut self.log {
+                        log.push(std::mem::take(&mut arena.log));
+                    }
                 }
                 if *started == m.battles {
                     let scores: Vec<i32> = arena.robots.iter().map(|r| r.score).collect();
@@ -1491,6 +1550,59 @@ mod tests {
         assert_eq!(results.standings[0].entry, 1);
         assert!(results.standings[0].total > 0);
         assert_eq!(results.standings[1].total, 0);
+    }
+
+    #[test]
+    fn the_log_lists_every_battle_like_vbs() {
+        let mut runner = Runner::new_teams(
+            vec![
+                [
+                    bot("Crasher", false, ""),
+                    bot("s1", false, ""),
+                    bot("s2", false, ""),
+                ],
+                [
+                    bot("Idler", true, ""),
+                    bot("s3", true, ""),
+                    bot("s4", true, ""),
+                ],
+            ],
+            settings(2, 0, false),
+            3,
+        )
+        .keep_log();
+        runner.run();
+        let log = runner.log().unwrap();
+        assert_eq!(log.len(), 2);
+        assert!(log.iter().all(|battle| battle.len() == 6));
+        let crasher = log[0].iter().find(|l| l.name == "Crasher").unwrap();
+        assert!(matches!(crasher.death, Some((_, LogKiller::Bugged))));
+        let idler = log[0].iter().find(|l| l.name == "Idler").unwrap();
+        assert_eq!(idler.death, None);
+        assert!(idler.survival > 0);
+        let text = log_text(log);
+        assert!(
+            text.starts_with(
+                "Name\t\t\t\t Killer\t\t\t\tDeath Time\tKill Points\tSurvival Points\n"
+            )
+        );
+        assert!(text.contains(&format!(
+            "Idler{}-\t\t\t\t\t-\t\t0\t\t{}\n",
+            " ".repeat(20),
+            idler.survival
+        )));
+        assert!(text.contains(&format!("Crasher{}Bugged\t\t\t\t", " ".repeat(18))));
+        // A blank line after each battle.
+        assert_eq!(text.matches("\n\n").count(), 2);
+        assert_eq!(log_name(&"x".repeat(30)), format!("{}  ", "x".repeat(23)));
+        // Without keep_log, nothing is kept.
+        let mut quiet = Runner::new(
+            vec![bot("a", true, ""), bot("b", true, "")],
+            settings(1, 0, false),
+            1,
+        );
+        quiet.run();
+        assert!(quiet.log().is_none());
     }
 
     #[test]

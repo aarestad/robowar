@@ -149,6 +149,28 @@ impl std::fmt::Display for Death {
     }
 }
 
+/// One robot's line in the tournament log (VB's `TournamentLogType`):
+/// how its last battle went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogLine {
+    pub name: String,
+    /// When it died and who is put down for it; `None` if it survived.
+    pub death: Option<(i32, LogKiller)>,
+    /// Kill points and survival points in the battle.
+    pub kills: i32,
+    pub survival: i32,
+}
+
+/// Who killed a robot, as the log names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogKiller {
+    Robot(String),
+    Overloaded,
+    Bugged,
+    /// Walls, collisions, suicides and teammates.
+    NoCredit,
+}
+
 /// A robot's score and HISTORY (see `Arena::records`).
 #[derive(Debug, Clone)]
 pub struct Record {
@@ -723,6 +745,8 @@ pub struct Arena {
     pub robots: Vec<RobotState>,
     /// Sounds made since the UI last took them.
     pub sounds: Sounds,
+    /// How the last battle ended, robot by robot (empty while it runs).
+    pub log: Vec<LogLine>,
     /// Shots in flight.
     pub shots: Shots,
     /// The current chronon, counting from 0.
@@ -792,6 +816,7 @@ impl Arena {
             debug_instruction: false,
             progress: None,
             sounds: Sounds::default(),
+            log: Vec::new(),
         }
     }
 
@@ -810,6 +835,7 @@ impl Arena {
     /// Starts a battle: places the robots and resets their state. The same
     /// seed gives the same battle.
     pub fn start_with_seed(&mut self, seed: u32) {
+        self.log.clear();
         self.seed = seed;
         self.rng = Rng::new(seed);
         self.replaying = false;
@@ -1392,6 +1418,28 @@ impl Arena {
             return;
         }
         let survival = scoring::survival(&outcomes);
+        self.log = self
+            .robots
+            .iter()
+            .zip(&outcomes)
+            .zip(&survival.points)
+            .map(|((r, o), &points)| LogLine {
+                name: r.name.clone(),
+                death: o.death.map(|(chronon, killer)| {
+                    let killer = match killer {
+                        Killer::Robot(k) => LogKiller::Robot(
+                            self.robots.get(k).map_or(String::new(), |k| k.name.clone()),
+                        ),
+                        Killer::Overloaded => LogKiller::Overloaded,
+                        Killer::Buggy => LogKiller::Bugged,
+                        Killer::NoCredit => LogKiller::NoCredit,
+                    };
+                    (chronon, killer)
+                }),
+                kills: r.registers.kills,
+                survival: points,
+            })
+            .collect();
         let n = self.robots.len();
         let all_alive = self.robots.iter().all(|r| r.alive);
         for (i, r) in self.robots.iter_mut().enumerate() {

@@ -12,12 +12,14 @@ use crate::tournament::Report;
 use crate::ui::dialogs;
 
 /// Shows `report`. `text` is the results file's text (for Save As);
-/// `saved` says where it was written, or why it wasn't.
+/// `saved` says where it was written, or why it wasn't, and `log` the
+/// same for the battle log, if one was kept.
 pub fn create_tournament_results_window(
     parent: &impl IsA<gtk::Window>,
     report: &Report,
     text: &str,
     saved: Result<PathBuf, String>,
+    log: Option<Result<PathBuf, String>>,
 ) -> gtk::Window {
     let window = gtk::Window::builder()
         .title(&report.title)
@@ -103,6 +105,18 @@ pub fn create_tournament_results_window(
     note.set_xalign(0.0);
     note.add_css_class(if saved.is_ok() { "dim-label" } else { "error" });
     main_box.append(&note);
+    if let Some(log) = &log {
+        let l = gtk::Label::new(Some(&match log {
+            Ok(path) => format!("Battle log saved in {}", path.display()),
+            Err(e) => e.clone(),
+        }));
+        l.set_halign(gtk::Align::Start);
+        l.set_wrap(true);
+        l.set_max_width_chars(70);
+        l.set_xalign(0.0);
+        l.add_css_class(if log.is_ok() { "dim-label" } else { "error" });
+        main_box.append(&l);
+    }
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     buttons.set_halign(gtk::Align::End);

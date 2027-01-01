@@ -61,6 +61,7 @@ struct Window {
     results_label: gtk::Label,
     change: gtk::Button,
     ask_overwrite: gtk::CheckButton,
+    keep_log: gtk::CheckButton,
     run: gtk::Button,
     samples_dir: PathBuf,
     results_dir: PathBuf,
@@ -424,6 +425,11 @@ impl Window {
         let mut rng = Rng::new(glib::random_int());
         let plan = Test::new(opponents.len(), self.teams.get(), self.settings(), &mut rng);
         let runner = Runner::with(plan, robots, rng);
+        let runner = if self.keep_log.is_active() {
+            runner.keep_log()
+        } else {
+            runner
+        };
         run_with_progress(&self.window, "Test", runner, results_path);
     }
 }
@@ -570,8 +576,13 @@ pub fn create_test_robot_window(
     let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let ask = gtk::CheckButton::with_label("Ask before overwriting results file");
     ask.set_active(ask_overwrite);
-    ask.set_hexpand(true);
     bottom.append(&ask);
+    let keep_log = gtk::CheckButton::with_label("Save a Log of Every Battle");
+    keep_log.set_tooltip_text(Some(
+        "Who killed whom and when, with each robot's points, in a file beside the results",
+    ));
+    keep_log.set_hexpand(true);
+    bottom.append(&keep_log);
     let close = gtk::Button::with_label("Close");
     let run = gtk::Button::with_label("Run");
     run.add_css_class("suggested-action");
@@ -599,6 +610,7 @@ pub fn create_test_robot_window(
         results_label,
         change: change.clone(),
         ask_overwrite: ask.clone(),
+        keep_log,
         run: run.clone(),
         samples_dir,
         results_dir,

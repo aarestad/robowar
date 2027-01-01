@@ -16,6 +16,7 @@ use crate::arena::hardware::{self, Points};
 use crate::arena::robot::{Robot, is_robot_file, read_robot_file};
 use crate::tournament::{
     Class, Outcome, Plan, Rules, Runner, Settings, Status, TEAM_TAG_HELP, TeamFiles, find_teams,
+    log_text,
 };
 use crate::ui::dialogs;
 use crate::ui::tournament_results::create_tournament_results_window;
@@ -63,6 +64,7 @@ struct Window {
     low_energy: gtk::CheckButton,
     mac_scoring: gtk::CheckButton,
     circle: gtk::CheckButton,
+    keep_log: gtk::CheckButton,
     duels: gtk::SpinButton,
     groups: gtk::SpinButton,
     results_path: RefCell<PathBuf>,
@@ -547,6 +549,11 @@ impl Window {
         } else {
             Runner::new(robots, self.settings(), seed)
         };
+        let runner = if self.keep_log.is_active() {
+            runner.keep_log()
+        } else {
+            runner
+        };
         run_with_progress(
             &self.window,
             "Tournament",
@@ -571,9 +578,18 @@ fn robot_dialog(title: &str) -> gtk::FileDialog {
         .build()
 }
 
+/// Where the battle log goes: beside the results, named after them.
+pub fn log_path(results_path: &Path) -> PathBuf {
+    let stem = results_path
+        .file_stem()
+        .map_or("Results".into(), |s| s.to_string_lossy().into_owned());
+    results_path.with_file_name(format!("{stem} - Log.txt"))
+}
+
 /// Runs a tournament or test, showing which battle it is on, with a Stop
-/// button; at the end it saves the results to `results_path` and shows
-/// them. `title` names the window.
+/// button; at the end it saves the results to `results_path` (and the
+/// runner's log beside them, if it keeps one) and shows them. `title`
+/// names the window.
 pub fn run_with_progress<P: Plan + 'static>(
     parent: &gtk::Window,
     title: &str,
@@ -672,8 +688,20 @@ pub fn run_with_progress<P: Plan + 'static>(
                 let saved = std::fs::write(&results_path, &text)
                     .map(|_| results_path.clone())
                     .map_err(|e| format!("Could not save {}: {e}", results_path.display()));
-                create_tournament_results_window(&parent, &results.report(&names), &text, saved)
-                    .present();
+                let log = runner.borrow().log().map(|battles| {
+                    let path = log_path(&results_path);
+                    std::fs::write(&path, log_text(battles))
+                        .map(|_| path.clone())
+                        .map_err(|e| format!("Could not save {}: {e}", path.display()))
+                });
+                create_tournament_results_window(
+                    &parent,
+                    &results.report(&names),
+                    &text,
+                    saved,
+                    log,
+                )
+                .present();
                 glib::ControlFlow::Break
             }
         }
@@ -841,8 +869,13 @@ pub fn create_tournament_window(
     let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let ask = gtk::CheckButton::with_label("Ask before overwriting results file");
     ask.set_active(ask_overwrite);
-    ask.set_hexpand(true);
     bottom.append(&ask);
+    let keep_log = gtk::CheckButton::with_label("Save a Log of Every Battle");
+    keep_log.set_tooltip_text(Some(
+        "Who killed whom and when, with each robot's points, in a file beside the results",
+    ));
+    keep_log.set_hexpand(true);
+    bottom.append(&keep_log);
     let close = gtk::Button::with_label("Close");
     let run = gtk::Button::with_label("Run!");
     run.add_css_class("suggested-action");
@@ -871,6 +904,7 @@ pub fn create_tournament_window(
         low_energy,
         mac_scoring,
         circle,
+        keep_log,
         duels,
         groups,
         results_path: RefCell::new(path),
@@ -936,4 +970,21 @@ pub fn create_tournament_window(
         ask.connect_toggled(move |b| (me.on_ask_overwrite)(b.is_active()));
     }
     window
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_goes_beside_the_results() {
+        assert_eq!(
+            log_path(Path::new("/docs/Tournament Results.txt")),
+            Path::new("/docs/Tournament Results - Log.txt")
+        );
+        assert_eq!(
+            log_path(Path::new("/docs/Test Results - Carne.txt")),
+            Path::new("/docs/Test Results - Carne - Log.txt")
+        );
+    }
 }
