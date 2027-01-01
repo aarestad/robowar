@@ -4,8 +4,9 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use gtk4 as gtk;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Default)]
 pub enum TutorialPage {
+    #[default]
     Introduction,
     CreatingRobot,
     Labels,
@@ -16,6 +17,7 @@ pub enum TutorialPage {
     Conclusion,
 }
 
+#[derive(Default)]
 pub struct Tutorial {
     pub current_page: TutorialPage,
 }
@@ -331,10 +333,7 @@ pub fn create_tutorial_window(_app: &gtk::Application) -> gtk::Window {
             "<span size='large' weight='bold'>{}</span>",
             t.get_title()
         ));
-        content_label_clone.set_markup(&format!(
-            "<span size='medium'>{}</span>",
-            t.get_content().replace("\n", "\n")
-        ));
+        content_label_clone.set_markup(&format!("<span size='medium'>{}</span>", t.get_content()));
 
         let page_num = match t.current_page {
             TutorialPage::Introduction => 1,

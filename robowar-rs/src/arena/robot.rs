@@ -243,8 +243,8 @@ pub fn parse_robot(name: &str, bytes: &[u8]) -> std::io::Result<Robot> {
         "machine code",
     )?;
     let mut code = Vec::new();
-    for pair in code_bytes.chunks_exact(2).take(MAX_INSTRUCTIONS) {
-        let instr = i16::from_le_bytes([pair[0], pair[1]]);
+    for &pair in code_bytes.as_chunks::<2>().0.iter().take(MAX_INSTRUCTIONS) {
+        let instr = i16::from_le_bytes(pair);
         code.push(instr);
         if instr == END {
             break;

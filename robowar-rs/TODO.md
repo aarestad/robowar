@@ -4,7 +4,7 @@ This list checks `robowar-rs` against [`../FEATURES.md`](../FEATURES.md), last u
 
 ## Current state
 
-The port is feature-complete: every item below is done, or closed on purpose (passwords, the old-format converter). 353 tests pass (`cargo test`), and the crate builds without warnings.
+The port is feature-complete: every item below is done, or closed on purpose (passwords, the old-format converter). 353 tests pass (`cargo test`), and clippy is clean.
 
 | Area | State |
 |---|---|
@@ -49,9 +49,9 @@ The tutorial describes these, but VB never had them (see `FEATURES.md`):
 ### Housekeeping (optional)
 
 - [x] README (`README.md`)
-- [ ] CI running `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test`
+- [x] CI (`../.github/workflows/robowar-rs.yml`): on Linux, `cargo fmt --check`, `cargo clippy --all-targets -D warnings`, `cargo test` and a build without sound; on macOS, `cargo test`
 - [ ] A macOS app bundle, so RoboWar starts without `cargo run`
-- [ ] The old `chunks_exact` clippy warning in `arena/robot.rs`
+- [x] Clippy warnings: the old `chunks_exact` one in `arena/robot.rs`, and two in `ui/tutorial.rs`. Clippy is clean with `-D warnings`
 
 ---
 

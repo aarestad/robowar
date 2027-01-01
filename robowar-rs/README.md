@@ -89,8 +89,10 @@ Before committing, also run:
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 ```
+
+CI (`../.github/workflows/robowar-rs.yml`) runs all three on Linux for every push to master and every pull request that touches `robowar-rs/`. It also builds without sound, and runs the tests on macOS.
 
 ## Layout
 
