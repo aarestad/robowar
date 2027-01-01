@@ -15,7 +15,7 @@
   "debugger_window_x": 9945,
   "print_instruction_numbers": true,
   "syntax_coloring": true,
-  "battle_speed": 3,
+  "battle_speed": 4,
   "change_resolution": false,
   "speed_constant": 1.0,
   "auto_no_sound": true,

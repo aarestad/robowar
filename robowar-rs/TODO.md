@@ -213,10 +213,10 @@ way and checks they end exactly as if run straight through.
 
 ## P8: Other
 
-- [ ] Legacy `.RWR` format converter (`Convert`, `Inst2MagicNumber`), if any robots still need it
+- [x] ~~Legacy `.RWR` format converter (`Convert`, `Inst2MagicNumber`)~~: not needed. None of the robots in the repo use the old text format (`<Code>`, `<Hardware>`, `<Machinecode>`, with `#n.ico`/`#n.WAV` files beside it); build it if an old robot turns up, to test against a real file
 - [x] Verify the `.cfg` byte offsets in `config/mod.rs` against `MainWindow.frm`: the positions were right, but were read 0-based (VB's are 1-based), and the three `Integer` fields (3250, 3500, 9000) were read as 4 bytes. Fixed, tested against VB's layout, and `resources/MainPrefs.json` regenerated from RoboWar 5's `MainPrefs.cfg` (it had a speed constant of 5.8e-39 and battle speed 0)
 - [x] Remove dead UI scaffolding: `file_dialog.rs` and `creating_log.rs` (VB's log progress window) were unused; every file chooser is `gtk::FileDialog`. The crate builds without warnings now
-- [ ] Passwords: VB never implemented them; decide whether to drop them
+- [x] ~~Passwords~~: dropped. VB's Set Password only said it didn't work yet, and passwords were gone from the last Mac version
 
 ## Testing
 
