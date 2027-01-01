@@ -20,10 +20,11 @@ use super::interrupts::Interrupt;
 use super::interrupts::Interrupts;
 use super::registers::{ARENA_MAX, HISTORY_SIZE, Registers, RobotIo};
 use super::rng::Rng;
-use super::robot::{Robot, RobotHardware};
+use super::robot::{Robot, RobotHardware, SLOTS};
 use super::scoring::{self, Killer, Outcome};
 use super::sensors::{self, Body, cosine, sine};
 use super::shots::{Shot, ShotKind, Shots, Victim};
+use super::sound::{self, Sound, Sounds, Stock};
 use super::vm::{Register, Vm, VmError, VmErrorKind};
 
 /// Debugging one robot: the battle stops before each of its instructions
@@ -205,6 +206,11 @@ pub struct RobotState {
     pub start: (i32, i32),
     /// Which of its icons the robot shows.
     pub icon: IconState,
+    /// Which of its own sounds the robot has.
+    pub own_sounds: [bool; SLOTS],
+    /// When its drone sound last played: drones sound at most every 3
+    /// chronons, as in VB.
+    drone_sound_at: i32,
 }
 
 impl RobotState {
@@ -229,6 +235,8 @@ impl RobotState {
             history_backup: [0; HISTORY_SIZE + 1],
             start: (0, 0),
             icon: IconState::default(),
+            own_sounds: std::array::from_fn(|c| robot.sounds[c].is_some()),
+            drone_sound_at: NEVER,
         }
     }
 
@@ -263,6 +271,7 @@ impl RobotState {
         self.last_hitter = None;
         self.start = start;
         self.icon = IconState::default();
+        self.drone_sound_at = NEVER;
     }
 
     fn can_act(&self) -> bool {
@@ -308,8 +317,17 @@ pub type Signals = [[i32; 10]; 3];
 /// The `RobotIo` a robot runs against: its own registers, plus the rest of
 /// the arena. While a robot runs, its registers are moved out of
 /// `robots[me]` into `regs`.
+/// A chronon long before any battle.
+const NEVER: i32 = -1000;
+const DRONE_SOUND_GAP: i32 = 3;
+
 struct ArenaIo<'a> {
     me: usize,
+    /// Sounds the robot makes.
+    sounds: &'a mut Sounds,
+    /// Whether a drone it launches may sound, and whether one did.
+    drone_may_sound: bool,
+    drone_sounded: bool,
     regs: &'a mut Registers,
     robots: &'a [RobotState],
     shots: &'a mut Shots,
@@ -584,6 +602,21 @@ impl ArenaIo<'_> {
         if self.regs.bullet_mode == 20 && matches!(reg, Register::Fire | Register::Bullet) {
             self.regs.bullet_mode = 2;
         }
+        let stock = match shot.kind {
+            ShotKind::Bullet | ShotKind::ExplosiveBullet => Some(Stock::Bullet),
+            ShotKind::Missile => Some(Stock::Missile),
+            ShotKind::Hellbore => Some(Stock::Hellbore),
+            ShotKind::Mine => Some(Stock::Mine),
+            ShotKind::Laser => Some(Stock::Laser),
+            ShotKind::Drone if self.drone_may_sound => {
+                self.drone_sounded = true;
+                Some(Stock::Drone)
+            }
+            _ => None,
+        };
+        if let Some(stock) = stock {
+            self.sounds.push(Sound::Stock(stock));
+        }
         self.shots.add(shot);
         self.regs.fired = true;
         Ok(())
@@ -657,6 +690,8 @@ impl RobotIo for ArenaIo<'_> {
 
 pub struct Arena {
     pub robots: Vec<RobotState>,
+    /// Sounds made since the UI last took them.
+    pub sounds: Sounds,
     /// Shots in flight.
     pub shots: Shots,
     /// The current chronon, counting from 0.
@@ -725,6 +760,7 @@ impl Arena {
             debug: None,
             debug_instruction: false,
             progress: None,
+            sounds: Sounds::default(),
         }
     }
 
@@ -800,6 +836,7 @@ impl Arena {
         }
         self.signals = [[0; 10]; 3];
         self.shots.clear();
+        self.sounds.clear();
         self.running = true;
         self.winner = None;
         self.end_at = None;
@@ -948,6 +985,14 @@ impl Arena {
                     }
                     check = pausing;
                     let done = vm.execute_next(io);
+                    if let Some(slot) = vm.action.play_sound.take()
+                        && io.me().own_sounds[usize::from(slot)]
+                    {
+                        io.sounds.push(Sound::Robot { robot: io.me, slot });
+                    }
+                    if std::mem::take(&mut vm.action.beep) {
+                        io.sounds.push(Sound::Stock(Stock::Beep));
+                    }
                     if !done.free {
                         t.charged += 1;
                     }
@@ -1001,8 +1046,14 @@ impl Arena {
         };
         let mut vm = std::mem::take(&mut self.robots[i].vm);
         let mut regs = std::mem::take(&mut self.robots[i].registers);
+        let debugged = self.debug.is_some_and(|d| d.robot == i);
+        let drone_may_sound =
+            debugged || self.chronon - self.robots[i].drone_sound_at >= DRONE_SOUND_GAP;
         let mut io = ArenaIo {
             me: i,
+            sounds: &mut self.sounds,
+            drone_may_sound,
+            drone_sounded: false,
             regs: &mut regs,
             robots: &self.robots,
             shots: &mut self.shots,
@@ -1012,6 +1063,7 @@ impl Arena {
             robots_left,
         };
         let result = f(&mut vm, &mut io);
+        let drone_sounded = io.drone_sounded;
         let signalled = std::mem::take(&mut io.signalled);
         for j in signalled {
             self.robots[j].vm.interrupts.queue(Interrupt::Signal);
@@ -1019,6 +1071,9 @@ impl Arena {
         let robot = &mut self.robots[i];
         robot.vm = vm;
         robot.registers = regs;
+        if drone_sounded {
+            robot.drone_sound_at = self.chronon;
+        }
         result
     }
 
@@ -1028,8 +1083,12 @@ impl Arena {
         let mut shots = self.shots.clone();
         let mut signals = self.signals;
         let mut rng = self.rng.clone();
+        let mut sounds = Sounds::default();
         let io = ArenaIo {
             me: i,
+            sounds: &mut sounds,
+            drone_may_sound: false,
+            drone_sounded: false,
             regs: &mut regs,
             robots: &self.robots,
             shots: &mut shots,
@@ -1087,9 +1146,11 @@ impl Arena {
                 icon: &mut r.icon,
                 hit_icon: r.hardware.hit_icon != 0,
                 block_icon: r.hardware.block_icon != 0,
+                own_sounds: r.own_sounds,
             })
             .collect();
-        self.shots.advance(self.chronon, &mut victims);
+        self.shots
+            .advance(self.chronon, &mut victims, &mut self.sounds);
     }
 
     /// Ends the battle now.
@@ -1168,6 +1229,21 @@ impl Arena {
                 continue;
             }
             if self.robots[i].collision.is_none() {
+                // The other robot's collision sound, else this one's.
+                let sound = if self.robots[t].own_sounds[usize::from(sound::COLLISION)] {
+                    Sound::Robot {
+                        robot: t,
+                        slot: sound::COLLISION,
+                    }
+                } else {
+                    Sound::event(
+                        i,
+                        &self.robots[i].own_sounds,
+                        sound::COLLISION,
+                        Stock::Collision,
+                    )
+                };
+                self.sounds.push(sound);
                 let robot = &mut self.robots[i];
                 robot.collision = Some(t);
                 robot.take_collision_hit();
@@ -1197,6 +1273,12 @@ impl Arena {
         let near = |v: i32| !(WALL_MARGIN..=ARENA_MAX - WALL_MARGIN).contains(&v);
         robot.wall = near(r.x) || near(r.y);
         if robot.wall {
+            self.sounds.push(Sound::event(
+                i,
+                &robot.own_sounds,
+                sound::COLLISION,
+                Stock::Collision,
+            ));
             r.damage = r.damage.min(r.damage - WALL_DAMAGE + r.shield);
             r.shield = (r.shield - WALL_DAMAGE).max(0);
             let (x, y) = (r.x.clamp(0, ARENA_MAX), r.y.clamp(0, ARENA_MAX));
@@ -1277,6 +1359,12 @@ impl Arena {
     fn handle_death(&mut self, i: usize) {
         let robot = &mut self.robots[i];
         robot.icon.die(robot.hardware.death_icon == 1);
+        self.sounds.push(Sound::event(
+            i,
+            &robot.own_sounds,
+            sound::DEATH,
+            Stock::Death,
+        ));
         (robot.registers.x, robot.registers.y) = GRAVEYARD;
         // Kill credit: not for wall or collision deaths, or for killing
         // yourself or a teammate.
@@ -2579,6 +2667,70 @@ mod tests {
         }
         assert!(stops > 0);
         assert_eq!(battle_summary(&plain), battle_summary(&debugged));
+    }
+
+    #[test]
+    fn robots_make_the_sounds_of_what_they_do() {
+        use crate::arena::sound::{Sound, Stock};
+        // Fires a missile, plays its sounds 4 and 5 (it only has 4), beeps.
+        let code = [
+            10,
+            reg(Register::Missile),
+            STORE,
+            i(Instruction::Sound(4)),
+            i(Instruction::Sound(5)),
+            i(Instruction::Beep),
+            SYNC,
+            0,
+            JUMP,
+        ];
+        let mut shooter = robot(&code, 10);
+        shooter.hardware.missiles = 1;
+        shooter.sounds[4] = Some(b"RIFF".to_vec());
+        let mut arena = arena(&[shooter, robot(&IDLE, 5)]);
+        put(&mut arena, 0, 100, 100);
+        put(&mut arena, 1, 200, 250);
+        arena.sounds.clear();
+        arena.step();
+        assert_eq!(
+            arena.sounds.take(),
+            vec![
+                Sound::Stock(Stock::Missile),
+                Sound::Robot { robot: 0, slot: 4 },
+                Sound::Stock(Stock::Beep),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_robots_death_sound_replaces_the_stock_one() {
+        use crate::arena::sound::{Sound, Stock};
+        let crash = [1, 0, i(Instruction::Division)];
+        let mut own = robot(&crash, 5);
+        own.sounds[0] = Some(b"RIFF".to_vec());
+        let mut arena = arena(&[own, robot(&crash, 5), robot(&IDLE, 5)]);
+        for (n, (x, y)) in [(60, 60), (150, 150), (240, 240)].into_iter().enumerate() {
+            put(&mut arena, n, x, y);
+        }
+        arena.sounds.clear();
+        arena.step();
+        let sounds = arena.sounds.take();
+        assert!(sounds.contains(&Sound::Robot { robot: 0, slot: 0 }));
+        assert!(sounds.contains(&Sound::Stock(Stock::Death)));
+    }
+
+    #[test]
+    fn touching_a_wall_sounds_every_chronon() {
+        use crate::arena::sound::{Sound, Stock};
+        let mut arena = arena(&[robot(&IDLE, 5), robot(&IDLE, 5)]);
+        put(&mut arena, 0, 2, 150);
+        put(&mut arena, 1, 200, 150);
+        arena.robots[0].registers.damage = 1000;
+        for _ in 0..3 {
+            arena.sounds.clear();
+            arena.step();
+            assert_eq!(arena.sounds.take(), vec![Sound::Stock(Stock::Collision)]);
+        }
     }
 
     fn arena_with_crash() -> Arena {

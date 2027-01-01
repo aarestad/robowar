@@ -10,6 +10,7 @@ pub mod hardware;
 pub mod history_window;
 pub mod icon_factory;
 pub mod main_window;
+pub mod recording_studio;
 pub mod test_tourney;
 pub mod tournament;
 pub mod tournament_results;

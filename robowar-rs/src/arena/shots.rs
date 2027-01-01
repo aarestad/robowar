@@ -7,7 +7,9 @@
 //! damage in the pass where they go off.
 
 use super::icon_state::{self, IconState};
+use super::robot::SLOTS;
 use super::sensors::{cosine, sine};
+use super::sound::{self, Sound, Sounds, Stock};
 
 /// What a pending hit does to the robot it hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +105,9 @@ pub struct Victim<'a> {
     pub icon: &'a mut IconState,
     pub hit_icon: bool,
     pub block_icon: bool,
+    /// Which of its own sounds the robot has (its hit and block sounds
+    /// replace the stock hit sound).
+    pub own_sounds: [bool; SLOTS],
 }
 
 impl Victim<'_> {
@@ -188,7 +193,7 @@ impl Shots {
     }
 
     /// One shot pass: every shot moves, hits or goes off.
-    pub fn advance(&mut self, chronon: i32, robots: &mut [Victim]) {
+    pub fn advance(&mut self, chronon: i32, robots: &mut [Victim], sounds: &mut Sounds) {
         let mut any = false;
         for i in 0..self.list.len() {
             let mut shot = self.list[i];
@@ -273,6 +278,7 @@ impl Shots {
                     if chronon - shot.fire_time >= DETONATION_DELAY {
                         shot.kind = ShotKind::Gone;
                         self.blast(&shot, DETONATION_SQ, 2.0, robots);
+                        sounds.push(Sound::Stock(Stock::Blast));
                     }
                 }
                 ShotKind::TacNuke => {
@@ -280,6 +286,7 @@ impl Shots {
                     if chronon - shot.fire_time >= NUKE_DELAY {
                         shot.kind = ShotKind::Gone;
                         self.blast(&shot, NUKE_SQ, 2.0, robots);
+                        sounds.push(Sound::Stock(Stock::Blast));
                     }
                 }
                 ShotKind::MegaNuke => {
@@ -287,6 +294,7 @@ impl Shots {
                     if chronon - shot.fire_time >= MEGANUKE_DELAY {
                         shot.kind = ShotKind::Gone;
                         self.blast(&shot, NUKE_SQ, MEGANUKE_POWER, robots);
+                        sounds.push(Sound::Stock(Stock::Blast));
                     }
                 }
                 ShotKind::Mine => {
@@ -324,7 +332,9 @@ impl Shots {
                     hit(&mut shot, Hit::Damage(target), robots);
                 }
                 ShotKind::Hit(h) => {
-                    apply(h, shot.power, robots);
+                    if let Some(sound) = apply(h, shot.power, robots) {
+                        sounds.push(sound);
+                    }
                     shot.kind = ShotKind::Gone;
                 }
             }
@@ -403,8 +413,9 @@ fn hit(shot: &mut Shot, h: Hit, robots: &mut [Victim]) {
 }
 
 /// A pending hit lands. The robot flashes its hit icon, or its block icon
-/// when the shield took all of it (VB's shot manager).
-fn apply(h: Hit, power: i32, robots: &mut [Victim]) {
+/// when the shield took all of it (VB's shot manager), and the hit or block
+/// sound to play is returned. Hellbores make no sound.
+fn apply(h: Hit, power: i32, robots: &mut [Victim]) -> Option<Sound> {
     let flash = |v: &mut Victim, slot: u8, wanted: bool| {
         if wanted {
             v.icon.flash(slot);
@@ -419,9 +430,11 @@ fn apply(h: Hit, power: i32, robots: &mut [Victim]) {
                 *v.shield = 0;
                 let wanted = v.hit_icon;
                 flash(v, icon_state::HIT, wanted);
+                Some(Sound::event(r, &v.own_sounds, sound::HIT, Stock::Hit))
             } else {
                 let wanted = v.block_icon;
                 flash(v, icon_state::BLOCK, wanted);
+                Some(Sound::event(r, &v.own_sounds, sound::BLOCK, Stock::Hit))
             }
         }
         Hit::Stun(r) => {
@@ -429,12 +442,14 @@ fn apply(h: Hit, power: i32, robots: &mut [Victim]) {
             *v.stunned += power;
             let wanted = v.hit_icon;
             flash(v, icon_state::HIT, wanted);
+            Some(Sound::event(r, &v.own_sounds, sound::HIT, Stock::Hit))
         }
         Hit::ShieldBreak(r) => {
             let v = &mut robots[r];
             *v.shield = 0;
             let wanted = v.hit_icon;
             flash(v, icon_state::HIT, wanted);
+            None
         }
     }
 }
@@ -465,6 +480,7 @@ mod tests {
         stunned: i32,
         last_hitter: Option<usize>,
         icon: IconState,
+        own_sounds: [bool; SLOTS],
     }
 
     fn bot(x: i32, y: i32) -> Bot {
@@ -477,10 +493,12 @@ mod tests {
             stunned: 0,
             last_hitter: None,
             icon: IconState::default(),
+            own_sounds: [false; SLOTS],
         }
     }
 
-    fn pass(shots: &mut Shots, chronon: i32, bots: &mut [Bot]) {
+    /// One shot pass; returns the sounds it made.
+    fn pass(shots: &mut Shots, chronon: i32, bots: &mut [Bot]) -> Vec<Sound> {
         let mut v: Vec<Victim> = bots
             .iter_mut()
             .map(|b| Victim {
@@ -494,9 +512,36 @@ mod tests {
                 icon: &mut b.icon,
                 hit_icon: true,
                 block_icon: true,
+                own_sounds: b.own_sounds,
             })
             .collect();
-        shots.advance(chronon, &mut v);
+        let mut sounds = Sounds::default();
+        shots.advance(chronon, &mut v, &mut sounds);
+        sounds.take()
+    }
+
+    #[test]
+    fn hits_blocks_and_blasts_make_sounds() {
+        // A bullet lands on an unshielded robot with no sounds of its own,
+        // then on one with its own block sound and a big shield.
+        let mut bots = [bot(150, 150), bot(150, 50)];
+        bots[1].shield = 50;
+        bots[1].own_sounds[usize::from(sound::BLOCK)] = true;
+        let mut shots = Shots::default();
+        shots.add(fired(ShotKind::Bullet, 150.0, 162.0, 0, 10));
+        shots.add(fired(ShotKind::Bullet, 150.0, 62.0, 0, 10));
+        assert_eq!(pass(&mut shots, 1, &mut bots), vec![]);
+        assert_eq!(
+            pass(&mut shots, 2, &mut bots),
+            vec![Sound::Stock(Stock::Hit), Sound::Robot { robot: 1, slot: 2 }]
+        );
+        shots.add(Shot {
+            fire_time: 0,
+            ..fired(ShotKind::TacNuke, 20.0, 20.0, 0, 10)
+        });
+        let blasts: Vec<Vec<Sound>> = (3..=10).map(|c| pass(&mut shots, c, &mut bots)).collect();
+        assert_eq!(blasts.last(), Some(&vec![Sound::Stock(Stock::Blast)]));
+        assert!(blasts[..blasts.len() - 1].iter().all(Vec::is_empty));
     }
 
     fn fired(kind: ShotKind, x: f32, y: f32, angle: i32, power: i32) -> Shot {

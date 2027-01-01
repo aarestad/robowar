@@ -12,6 +12,7 @@ use gtk4 as gtk;
 
 use crate::arena::engine::{Advance, Arena, Debugging, Pause};
 use crate::arena::robot::load_sample_robots;
+use crate::arena::sound::Sound;
 use crate::config::{Preferences, load_preferences, save_preferences};
 use crate::roster::{self, Entry, Roster};
 use crate::ui::about::create_about_window;
@@ -21,6 +22,7 @@ use crate::ui::dialogs;
 use crate::ui::drafting_board::create_drafting_board;
 use crate::ui::hardware::create_hardware_window;
 use crate::ui::icon_factory::create_icon_factory;
+use crate::ui::recording_studio::create_recording_studio;
 use crate::ui::tutorial::create_tutorial_window;
 
 const ARENA_DRAW_SIZE: i32 = 450;
@@ -178,6 +180,30 @@ struct Battle {
 }
 
 impl Battle {
+    /// Plays the latest sound the battle made, if sounds are on. Like
+    /// RoboWar 5, the fast speeds are silent; each sound cuts off the last,
+    /// so of a frame's sounds only the latest would be heard anyway.
+    fn play_sounds(&mut self) {
+        let sounds = self.arena.sounds.take();
+        if !self.prefs.sounds || self.speed.chronons_per_second().is_none() {
+            return;
+        }
+        match sounds.last() {
+            Some(Sound::Stock(stock)) => crate::audio::play_stock(&get_sounds_path(), *stock),
+            Some(&Sound::Robot { robot, slot }) => {
+                if let Some(wav) = self
+                    .roster
+                    .entries
+                    .get(robot)
+                    .and_then(|e| e.robot.sounds[usize::from(slot)].as_deref())
+                {
+                    crate::audio::play(wav.into());
+                }
+            }
+            None => {}
+        }
+    }
+
     /// A fresh arena for the roster (VB resets the scores when robots change).
     fn rebuild_arena(&mut self) {
         let teams: Vec<u8> = self.arena.robots.iter().map(|r| r.team).collect();
@@ -252,6 +278,7 @@ struct View {
     edit_btn: gtk::Button,
     hardware_btn: gtk::Button,
     icons_btn: gtk::Button,
+    sounds_btn: gtk::Button,
     file: FileActions,
     debug: DebugActions,
     window: glib::WeakRef<gtk::ApplicationWindow>,
@@ -409,6 +436,8 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     let tutorial_btn = gtk::Button::with_label("Tutorial");
     let hardware_btn = gtk::Button::with_label("Hardware");
     let icons_btn = gtk::Button::with_label("Icons");
+    let sounds_btn = gtk::Button::with_label("Sounds");
+    sounds_btn.set_tooltip_text(Some("Recording Studio: the selected robot's sounds"));
     let edit_btn = gtk::Button::with_label("Edit Code");
     let about_btn = gtk::Button::with_label("About");
     for w in [
@@ -423,6 +452,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         tutorial_btn.upcast_ref(),
         hardware_btn.upcast_ref(),
         icons_btn.upcast_ref(),
+        sounds_btn.upcast_ref(),
         edit_btn.upcast_ref(),
         debug_btn.upcast_ref(),
         about_btn.upcast_ref(),
@@ -442,6 +472,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         ("Disallow Move and Shoot", p.move_and_shoot),
         ("Allow < -200 Energy", p.overload_enabled),
         ("Scoring: Mac (4.5.2)", p.scoring_system),
+        ("Sounds", p.sounds),
     ]
     .map(|(label, on)| {
         let check = gtk::CheckButton::with_label(label);
@@ -522,6 +553,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         edit_btn: edit_btn.clone(),
         hardware_btn: hardware_btn.clone(),
         icons_btn: icons_btn.clone(),
+        sounds_btn: sounds_btn.clone(),
         file: file_actions,
         debug: debug_actions,
         window: window.downgrade(),
@@ -619,7 +651,13 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
                 0 => b.prefs.chronon_limit = on,
                 1 => b.prefs.move_and_shoot = on,
                 2 => b.prefs.overload_enabled = on,
-                _ => b.prefs.scoring_system = on,
+                3 => b.prefs.scoring_system = on,
+                _ => {
+                    b.prefs.sounds = on;
+                    if !on {
+                        crate::audio::stop();
+                    }
+                }
             }
             let prefs = b.prefs.clone();
             b.arena.apply_preferences(&prefs);
@@ -676,6 +714,36 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
                 }
                 // The roster's thumbnails show the new standard icon.
                 rebuild_roster(&on_save_shared);
+                refresh(&on_save_shared);
+            })
+            .present();
+        });
+    }
+    {
+        let shared = shared.clone();
+        let window = window.downgrade();
+        sounds_btn.connect_clicked(move |_| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let (i, robot) = {
+                let b = shared.0.borrow();
+                let Some(i) = b.roster.selected else { return };
+                (i, b.roster.entries[i].robot.clone())
+            };
+            // Modal, like the Hardware Store, so `i` stays valid.
+            let on_save_shared = shared.clone();
+            let parent = window.clone();
+            create_recording_studio(&window, &robot, move |sounds| {
+                let saved = {
+                    let mut b = on_save_shared.0.borrow_mut();
+                    let saved = b.roster.store_sounds(i, sounds);
+                    b.rebuild_arena();
+                    saved
+                };
+                if let Err(e) = saved {
+                    show_error(&parent, "Could not save the robot", &e);
+                }
                 refresh(&on_save_shared);
             })
             .present();
@@ -820,6 +888,7 @@ fn play(shared: &Shared) {
                 }
             }
             b.count_chronons(n);
+            b.play_sounds();
             if let Some(p) = paused {
                 // Stopped for the debugger (perhaps started by a DEBUG
                 // instruction): hand over to it.
@@ -885,6 +954,7 @@ fn refresh(shared: &Shared) {
     view.edit_btn.set_sensitive(selected);
     view.hardware_btn.set_sensitive(selected);
     view.icons_btn.set_sensitive(selected);
+    view.sounds_btn.set_sensitive(selected);
     view.debug.robot.set_enabled(b.roster.selected.is_some());
     view.debug.before_crash.set_enabled(idle && b.fought);
     let f = &view.file;
@@ -1397,6 +1467,7 @@ fn debug_command(shared: &Shared, command: debugger::Command) {
                         }
                     }
                 }
+                b.play_sounds();
                 b.fought = true;
             }
             show_debugger(shared);

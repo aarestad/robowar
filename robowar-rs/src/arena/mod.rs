@@ -21,6 +21,8 @@ pub mod icon_state;
 
 pub mod shots;
 
+pub mod sound;
+
 pub mod scoring;
 
 pub mod compiler;

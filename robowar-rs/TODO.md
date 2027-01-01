@@ -137,11 +137,11 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 - [x] Repeat Battle (same seed and placement)
 - [x] Reset History
 - [ ] Show History (P7's History window)
-- [ ] Sound on/off; Auto No Sound
+- [x] Sound on/off (Options ▸ Sounds, saved). Auto No Sound needs nothing: VB had it commented out, and the fast speeds are always silent
 - [x] Preference toggles: 1500-chronon limit, Disallow Move and Shoot, Allow < −200 Energy, Mac scoring; saved to the user config folder through `config::save_preferences`
 - [ ] Drag robots while debugging
 - [x] Death animation: the last icon's quarters fly apart for 17 chronons from where the robot died (`DeathAnimation`)
-- [ ] Death sounds (with the Recording Studio, P5)
+- [x] Death sounds (the robot's own sound 0, else `Death.wav`)
 
 ## P5: Stations
 
@@ -178,8 +178,10 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 - [x] Wire it into the main window (the Icons button)
 
 ### Recording Studio (§12)
-- [ ] Doesn't exist yet. Needs 10 sound slots (0 Death, 1 Collision, 2 Block, 3 Hit, 4–9 user), WAV loading, play and delete
-- [ ] Engine hooks: SND0–9 and automatic event sounds, played through `rodio` (the `audio` feature is declared but empty, and `rodio` is optional and never used)
+- [x] Recording Studio window (Sounds button): 10 slots (0 Death, 1 Collision, 2 Block, 3 Hit, 4–9 user) with Choose/Replace (`.wav`, checked playable), Play, Delete, and Export (new); shows each sound's length and size; Save writes the robot file and its duplicates, Cancel/Escape/close ask first
+- [x] Engine hooks (`arena::sound`): weapon sounds (bullet, missile, hellbore, mine, laser, drone at most every 3 chronons), blasts, hit/block, collisions, walls, deaths, BEEP and SND0–9; a robot's own sounds 0–3 replace the stock ones as in VB
+- [x] Playback through `rodio` (`audio` feature, on by default; WAV only): each sound cuts off the last, as `sndPlaySound` did; Options ▸ Sounds turns it off; Fast, No Display and Ultra are silent, as in VB
+- [ ] VB's F1–F4 keys to switch to the other robot windows (with the Hardware Store's and Icon Factory's)
 
 ## P6: Debugger (§13)
 

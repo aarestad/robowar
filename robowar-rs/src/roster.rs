@@ -139,6 +139,30 @@ impl Roster {
         Ok(true)
     }
 
+    /// New sounds from the Recording Studio for the robot in slot `i`,
+    /// saved to its file and shared with every other copy of it. Returns
+    /// whether it was saved (an unsaved robot just keeps them).
+    pub fn store_sounds(
+        &mut self,
+        i: usize,
+        sounds: [Option<Vec<u8>>; SLOTS],
+    ) -> std::io::Result<bool> {
+        let Some(entry) = self.entries.get_mut(i) else {
+            return Ok(false);
+        };
+        entry.robot.sounds = sounds.clone();
+        let Some(path) = entry.path.clone() else {
+            return Ok(false);
+        };
+        for other in &mut self.entries {
+            if other.path.as_deref() == Some(path.as_path()) {
+                other.robot.sounds = sounds.clone();
+            }
+        }
+        save_robot_file(&path, &self.entries[i].robot)?;
+        Ok(true)
+    }
+
     /// Puts a freshly compiled robot in slot `i` and saves it to its file,
     /// as RoboWar 5's Drafting Board does. Every other copy of the same
     /// file picks up the new code and source, as `RefreshCode` does.
@@ -383,6 +407,30 @@ mod tests {
         assert_ne!(r.entries[2].robot.icons, icons);
         let saved = read_robot_file(&path).unwrap();
         assert_eq!((saved.icons, saved.hardware), (icons, hw));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_sounds_are_saved_and_shared_with_duplicates() {
+        let dir = temp_dir("sounds");
+        let path = dir.join("Bot.RWR");
+        let mut r = Roster::default();
+        r.add(new_robot(&standard(), &path).unwrap());
+        r.duplicate_selected();
+        r.add(named("other"));
+        let mut sounds: [Option<Vec<u8>>; SLOTS] = Default::default();
+        sounds[0] = Some(b"RIFF death".to_vec());
+        sounds[7] = Some(b"RIFF seven".to_vec());
+        assert!(r.store_sounds(0, sounds.clone()).unwrap());
+        assert_eq!(r.entries[1].robot.sounds, sounds);
+        assert_ne!(r.entries[2].robot.sounds, sounds);
+        let saved = read_robot_file(&path).unwrap();
+        assert_eq!(saved.sounds, sounds);
+        // The rest of the robot survives the longer file.
+        let template = read_robot_file(&standard()).unwrap();
+        assert_eq!(saved.code, template.code);
+        assert_eq!(saved.icons, template.icons);
+        assert!(!r.store_sounds(2, sounds).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
