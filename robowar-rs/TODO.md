@@ -169,11 +169,13 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
   (the generators ask for their numbers in one dialog with a live preview)
 
 ### Icon Factory (§11)
-- [ ] 10 icon slots (Standard, Shield, Death, Collision, Block, Hit, 6–9) read from and written to `.rwr`
-- [ ] Toggles for the automatic icons
-- [ ] Cut / Copy / Paste / Clear
+- [x] 10 icon slots (Standard, Shield, Death, Collision, Block, Hit, 6–9) read from and written to `.rwr`
+- [x] Toggles for the automatic icons (and the turret shape, as in VB)
+- [x] Cut / Copy / Paste / Clear, with multi-level Undo; Import (`.ico` or
+  any picture) and Export (`.ico`). Pasted pictures become 32×32 24-bit
+  icons, white edges see-through as in VB's `WriteIco`
 - [ ] Optional: a 32×32 pixel editor (the tutorial describes one; VB never had it)
-- [ ] Wire it into the main window
+- [x] Wire it into the main window (the Icons button)
 
 ### Recording Studio (§12)
 - [ ] Doesn't exist yet. Needs 10 sound slots (0 Death, 1 Collision, 2 Block, 3 Hit, 4–9 user), WAV loading, play and delete

@@ -154,6 +154,129 @@ fn decode_dib(b: &[u8]) -> Result<Icon, Error> {
     })
 }
 
+/// The size of a robot icon.
+pub const ICON_SIZE: usize = 32;
+
+/// Encodes an icon as a 24-bit `.ico` file with a transparency mask (as
+/// RoboWar 5's Icon Factory writes them). Pixels less than half opaque
+/// become transparent.
+pub fn encode_ico(icon: &Icon) -> Vec<u8> {
+    let (w, h) = (icon.width, icon.height);
+    let xor_row = row_len(w, 24);
+    let and_row = row_len(w, 1);
+    let image_len = 40 + (xor_row + and_row) * h;
+    let mut b = Vec::with_capacity(22 + image_len);
+    b.extend([0, 0, 1, 0, 1, 0]);
+    // 256 is stored as 0 in the directory.
+    b.extend([w as u8, h as u8, 0, 0, 1, 0, 24, 0]);
+    b.extend((image_len as u32).to_le_bytes());
+    b.extend(22u32.to_le_bytes());
+    b.extend(40u32.to_le_bytes());
+    b.extend((w as i32).to_le_bytes());
+    b.extend((2 * h as i32).to_le_bytes());
+    b.extend(1u16.to_le_bytes());
+    b.extend(24u16.to_le_bytes());
+    b.extend(0u32.to_le_bytes());
+    b.extend((((xor_row + and_row) * h) as u32).to_le_bytes());
+    b.extend([0u8; 16]);
+    let opaque = |p: u32| p >> 24 >= 0x80;
+    for y in (0..h).rev() {
+        let start = b.len();
+        for x in 0..w {
+            let p = icon.pixel(x, y);
+            // Transparent pixels are black in the image, as Windows expects.
+            let p = if opaque(p) { p } else { 0 };
+            b.extend([p as u8, (p >> 8) as u8, (p >> 16) as u8]);
+        }
+        b.resize(start + xor_row, 0);
+    }
+    for y in (0..h).rev() {
+        let mut row = vec![0u8; and_row];
+        for x in 0..w {
+            if !opaque(icon.pixel(x, y)) {
+                row[x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+        b.extend(row);
+    }
+    b
+}
+
+/// Makes a robot icon from an image (`0xAARRGGBB` pixels, top row first):
+/// scaled down to fit 32 × 32 if it is bigger, centred, the rest
+/// transparent. An image with no transparency gets RoboWar 5's: white
+/// reaching in from the edges is see-through.
+pub fn icon_from_image(width: usize, height: usize, pixels: &[u32]) -> Icon {
+    let scale = (width.max(height) as f64 / ICON_SIZE as f64).max(1.0);
+    let (sw, sh) = (
+        ((width as f64 / scale).round() as usize).clamp(1, ICON_SIZE),
+        ((height as f64 / scale).round() as usize).clamp(1, ICON_SIZE),
+    );
+    let (ox, oy) = ((ICON_SIZE - sw) / 2, (ICON_SIZE - sh) / 2);
+    let mut out = vec![0u32; ICON_SIZE * ICON_SIZE];
+    for y in 0..sh {
+        for x in 0..sw {
+            let src_x = ((x as f64 + 0.5) * scale) as usize;
+            let src_y = ((y as f64 + 0.5) * scale) as usize;
+            let p = pixels[src_y.min(height - 1) * width + src_x.min(width - 1)];
+            out[(y + oy) * ICON_SIZE + x + ox] = p;
+        }
+    }
+    let mut icon = Icon {
+        width: ICON_SIZE,
+        height: ICON_SIZE,
+        pixels: out,
+    };
+    if pixels.iter().all(|p| p >> 24 == 0xFF) {
+        clear_white_edges(&mut icon);
+    }
+    icon
+}
+
+/// VB's `WriteIco`: in each row, white pixels in from the left and right
+/// edges become transparent; then in each column, white or already
+/// transparent pixels in from the top and bottom do. (The padding round a
+/// small image counts as white.)
+fn clear_white_edges(icon: &mut Icon) {
+    const WHITE: u32 = 0xFFFF_FFFF;
+    let (w, h) = (icon.width, icon.height);
+    let mut clear = vec![false; w * h];
+    let white = |icon: &Icon, x: usize, y: usize| matches!(icon.pixel(x, y), WHITE | 0);
+    for y in 0..h {
+        for x in 0..w {
+            if !white(icon, x, y) {
+                break;
+            }
+            clear[y * w + x] = true;
+        }
+        for x in (0..w).rev() {
+            if !white(icon, x, y) {
+                break;
+            }
+            clear[y * w + x] = true;
+        }
+    }
+    for x in 0..w {
+        for y in 0..h {
+            if !(white(icon, x, y) || clear[y * w + x]) {
+                break;
+            }
+            clear[y * w + x] = true;
+        }
+        for y in (0..h).rev() {
+            if !(white(icon, x, y) || clear[y * w + x]) {
+                break;
+            }
+            clear[y * w + x] = true;
+        }
+    }
+    for (p, c) in icon.pixels.iter_mut().zip(clear) {
+        if c {
+            *p = 0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +362,66 @@ mod tests {
             assert_eq!(icon.pixel(x, y) >> 24, 0, "({x}, {y})");
         }
         assert!(icon.pixels.iter().any(|p| p >> 24 == 0xFF));
+    }
+
+    #[test]
+    fn encoded_icons_decode_to_the_same_pixels() {
+        let mut pixels = vec![0u32; 32 * 32];
+        for (i, p) in pixels.iter_mut().enumerate() {
+            *p = if i % 7 == 0 {
+                0
+            } else {
+                0xFF00_0000 | ((i as u32).wrapping_mul(2654435761) & 0xFF_FFFF)
+            };
+        }
+        let icon = Icon {
+            width: 32,
+            height: 32,
+            pixels,
+        };
+        let bytes = encode_ico(&icon);
+        assert_eq!(bytes.len(), 22 + 40 + 32 * 32 * 3 + 32 * 4);
+        assert_eq!(decode_ico(&bytes).unwrap(), icon);
+    }
+
+    #[test]
+    fn sample_icons_survive_a_round_trip() {
+        let robot = read_robot_file(&resources().join("robots/Vortex v2.2.RWR")).unwrap();
+        for bytes in robot.icons.iter().flatten() {
+            let icon = decode_ico(bytes).unwrap();
+            let opaque_or_clear: Vec<u32> = icon
+                .pixels
+                .iter()
+                .map(|&p| if p >> 24 >= 0x80 { p | 0xFF00_0000 } else { 0 })
+                .collect();
+            let again = decode_ico(&encode_ico(&icon)).unwrap();
+            assert_eq!(again.pixels, opaque_or_clear);
+        }
+    }
+
+    #[test]
+    fn images_become_32_by_32_with_white_edges_cleared() {
+        const W: u32 = 0xFFFF_FFFF;
+        const R: u32 = 0xFFFF_0000;
+        // 4 × 2: white, red, white, white / white, white, red, white.
+        let icon = icon_from_image(4, 2, &[W, R, W, W, W, W, R, W]);
+        assert_eq!((icon.width, icon.height), (32, 32));
+        // Centred at (14, 15); everything else transparent.
+        let row = |y: usize| -> Vec<u32> { (14..18).map(|x| icon.pixel(x, y)).collect() };
+        assert_eq!(row(15), [0, R, 0, 0]);
+        assert_eq!(row(16), [0, 0, R, 0]);
+        assert_eq!(icon.pixels.iter().filter(|&&p| p != 0).count(), 2);
+        // White enclosed by colour stays.
+        let mut ring = vec![R; 9];
+        ring[4] = W;
+        let icon = icon_from_image(3, 3, &ring);
+        assert_eq!(icon.pixel(15, 15), W);
+        // A big image is scaled down to fit.
+        let big = vec![R; 64 * 48];
+        let icon = icon_from_image(64, 48, &big);
+        assert_eq!(icon.pixels.iter().filter(|&&p| p == R).count(), 32 * 24);
+        // An image with its own transparency keeps its white.
+        let icon = icon_from_image(2, 1, &[W, 0]);
+        assert_eq!(icon.pixels.iter().filter(|&&p| p == W).count(), 1);
     }
 }

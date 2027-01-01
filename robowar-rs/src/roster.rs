@@ -7,7 +7,7 @@
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 
-use crate::arena::robot::{Robot, RobotHardware, read_robot_file, save_robot_file};
+use crate::arena::robot::{Robot, RobotHardware, SLOTS, read_robot_file, save_robot_file};
 
 /// RoboWar 5 battles hold up to six robots.
 pub const MAX_ROBOTS: usize = 6;
@@ -104,6 +104,34 @@ impl Roster {
         };
         for other in &mut self.entries {
             if other.path.as_deref() == Some(path.as_path()) {
+                other.robot.hardware = hardware.clone();
+            }
+        }
+        save_robot_file(&path, &self.entries[i].robot)?;
+        Ok(true)
+    }
+
+    /// The Icon Factory's changes: the icons, and the hardware that holds
+    /// the automatic-icon flags and turret shape. Saved to the robot's file,
+    /// and every copy of the same file picks them up (VB's `SkrivIcon`).
+    /// Returns whether the robot was written to a file.
+    pub fn store_icons(
+        &mut self,
+        i: usize,
+        icons: [Option<Vec<u8>>; SLOTS],
+        hardware: RobotHardware,
+    ) -> std::io::Result<bool> {
+        let Some(entry) = self.entries.get_mut(i) else {
+            return Ok(false);
+        };
+        entry.robot.icons = icons.clone();
+        entry.robot.hardware = hardware.clone();
+        let Some(path) = entry.path.clone() else {
+            return Ok(false);
+        };
+        for other in &mut self.entries {
+            if other.path.as_deref() == Some(path.as_path()) {
+                other.robot.icons = icons.clone();
                 other.robot.hardware = hardware.clone();
             }
         }
@@ -330,6 +358,31 @@ mod tests {
         assert_eq!(r.entries[1].robot.source, "1 2\r\n");
         assert_ne!(r.entries[2].robot.code, vec![1, 2, 20110]);
         assert_eq!(read_robot_file(&path).unwrap().code, vec![1, 2, 20110]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_icons_are_saved_and_shared_with_duplicates() {
+        let dir = temp_dir("icons");
+        let path = dir.join("Bot.RWR");
+        let mut r = Roster::default();
+        r.add(new_robot(&standard(), &path).unwrap());
+        r.duplicate_selected();
+        r.add(named("other"));
+        let mut icons: [Option<Vec<u8>>; SLOTS] = Default::default();
+        icons[0] = Some(vec![0, 0, 1, 0, 7]);
+        icons[9] = Some(vec![0, 0, 1, 0, 9, 9]);
+        let hw = RobotHardware {
+            death_icon: 1,
+            turret: 2,
+            ..RobotHardware::default()
+        };
+        assert!(r.store_icons(0, icons.clone(), hw.clone()).unwrap());
+        assert_eq!(r.entries[1].robot.icons, icons);
+        assert_eq!(r.entries[1].robot.hardware, hw);
+        assert_ne!(r.entries[2].robot.icons, icons);
+        let saved = read_robot_file(&path).unwrap();
+        assert_eq!((saved.icons, saved.hardware), (icons, hw));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

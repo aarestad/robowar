@@ -19,6 +19,7 @@ use crate::ui::arena_view::{self, RobotIcons};
 use crate::ui::dialogs;
 use crate::ui::drafting_board::create_drafting_board;
 use crate::ui::hardware::create_hardware_window;
+use crate::ui::icon_factory::create_icon_factory;
 use crate::ui::tutorial::create_tutorial_window;
 
 const ARENA_DRAW_SIZE: i32 = 450;
@@ -235,6 +236,7 @@ struct View {
     add_box: gtk::Box,
     edit_btn: gtk::Button,
     hardware_btn: gtk::Button,
+    icons_btn: gtk::Button,
     file: FileActions,
 }
 
@@ -337,6 +339,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     let reset_history_btn = gtk::Button::with_label("Reset History");
     let tutorial_btn = gtk::Button::with_label("Tutorial");
     let hardware_btn = gtk::Button::with_label("Hardware");
+    let icons_btn = gtk::Button::with_label("Icons");
     let edit_btn = gtk::Button::with_label("Edit Code");
     let about_btn = gtk::Button::with_label("About");
     for w in [
@@ -350,6 +353,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         reset_history_btn.upcast_ref(),
         tutorial_btn.upcast_ref(),
         hardware_btn.upcast_ref(),
+        icons_btn.upcast_ref(),
         edit_btn.upcast_ref(),
         about_btn.upcast_ref(),
     ] {
@@ -447,6 +451,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         add_box,
         edit_btn: edit_btn.clone(),
         hardware_btn: hardware_btn.clone(),
+        icons_btn: icons_btn.clone(),
         file: file_actions,
     });
 
@@ -566,6 +571,38 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     tutorial_btn.connect_clicked(move |_| {
         create_tutorial_window(&app_clone).present();
     });
+    {
+        let shared = shared.clone();
+        let window = window.downgrade();
+        icons_btn.connect_clicked(move |_| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let (i, robot) = {
+                let b = shared.0.borrow();
+                let Some(i) = b.roster.selected else { return };
+                (i, b.roster.entries[i].robot.clone())
+            };
+            // Modal, like the Hardware Store, so `i` stays valid.
+            let on_save_shared = shared.clone();
+            let parent = window.clone();
+            create_icon_factory(&window, &robot, move |icons, hardware| {
+                let saved = {
+                    let mut b = on_save_shared.0.borrow_mut();
+                    let saved = b.roster.store_icons(i, icons, hardware);
+                    b.rebuild_arena();
+                    saved
+                };
+                if let Err(e) = saved {
+                    show_error(&parent, "Could not save the robot", &e);
+                }
+                // The roster's thumbnails show the new standard icon.
+                rebuild_roster(&on_save_shared);
+                refresh(&on_save_shared);
+            })
+            .present();
+        });
+    }
     {
         let shared = shared.clone();
         let window = window.downgrade();
@@ -748,6 +785,7 @@ fn refresh(shared: &Shared) {
     view.add_box.set_sensitive(room);
     view.edit_btn.set_sensitive(selected);
     view.hardware_btn.set_sensitive(selected);
+    view.icons_btn.set_sensitive(selected);
     let f = &view.file;
     f.new.set_enabled(room);
     f.load.set_enabled(room);

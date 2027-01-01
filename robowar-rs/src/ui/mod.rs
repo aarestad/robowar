@@ -1,7 +1,6 @@
 pub mod about;
 pub mod app;
 pub mod arena_view;
-pub mod choose_icon;
 pub mod creating_log;
 pub mod debugger;
 pub mod dialogs;
@@ -9,6 +8,7 @@ pub mod drafting_board;
 pub mod file_dialog;
 pub mod hardware;
 pub mod history_window;
+pub mod icon_factory;
 pub mod main_window;
 pub mod test_tourney;
 pub mod tournament;
