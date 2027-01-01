@@ -1,6 +1,7 @@
 pub mod arena;
 pub mod config;
 pub mod icon;
+pub mod macros;
 pub mod roster;
 pub mod text_search;
 pub mod ui;

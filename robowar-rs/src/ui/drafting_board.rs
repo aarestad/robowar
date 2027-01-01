@@ -13,6 +13,7 @@ use gtk4 as gtk;
 use crate::arena::compiler::{self, Highlight, listing};
 use crate::arena::robot::Robot;
 use crate::config::Preferences;
+use crate::macros::{self, Beginner};
 use crate::text_search::{self, byte_offset, char_offset};
 use crate::ui::dialogs;
 
@@ -37,6 +38,11 @@ struct Board {
     font_css: gtk::CssProvider,
     /// Set by Cancel → Don't Save, so closing drops the edits.
     discard: Cell<bool>,
+    /// Where the last Custom Aim Loop ended (VB's `limit2`), for the next
+    /// one's defaults.
+    custom_aim_end: Cell<i32>,
+    /// Always start at x,y's last default (VB's `TheXYPos`).
+    start_xy: Cell<i32>,
 }
 
 /// VB's colours: comments RGB(0, 140, 70), labels RGB(0, 25, 150).
@@ -290,6 +296,174 @@ impl Board {
 
     /// Count Instructions: how many instructions the selection compiles to,
     /// leaving out labels and the zero-time ICONx, SNDx, BEEP and DEBUG.
+    /// Puts `code` in place of the selection, as one undoable edit. A space
+    /// or line break is added where it would otherwise run into the text
+    /// either side (VB's didn't, so `1 print drop` could merge with the
+    /// next word).
+    fn insert_code(&self, code: &str) {
+        self.buffer.begin_user_action();
+        self.buffer.delete_selection(true, true);
+        let at = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        let mut before = at;
+        let joins_before = before.backward_char()
+            && !before.char().is_whitespace()
+            && code.chars().next().is_some_and(|c| !c.is_whitespace());
+        let joins_after = !at.is_end()
+            && !at.char().is_whitespace()
+            && code.chars().last().is_some_and(|c| !c.is_whitespace());
+        let code = format!(
+            "{}{code}{}",
+            if joins_before { " " } else { "" },
+            if joins_after { "\n" } else { "" }
+        );
+        self.buffer.insert_at_cursor(&code);
+        self.buffer.end_user_action();
+        self.view.scroll_mark_onscreen(&self.buffer.get_insert());
+        self.view.grab_focus();
+    }
+
+    /// A Beginners menu item: its edit, or a message saying why not.
+    fn beginner(&self, item: Beginner) {
+        let text = self.text();
+        let cursor = byte_offset(&text, self.buffer.cursor_position().max(0) as usize);
+        match item.edit(&text, cursor) {
+            Ok(edit) => {
+                self.buffer.begin_user_action();
+                for (pos, s) in edit.inserts.iter().rev() {
+                    let mut at = self.buffer.iter_at_offset(char_offset(&text, *pos) as i32);
+                    self.buffer.insert(&mut at, s);
+                }
+                self.buffer.end_user_action();
+                let new_text = edit.apply(&text);
+                let at = self
+                    .buffer
+                    .iter_at_offset(char_offset(&new_text, edit.cursor) as i32);
+                self.buffer.place_cursor(&at);
+                self.view.scroll_mark_onscreen(&self.buffer.get_insert());
+                self.view.grab_focus();
+            }
+            Err(why) => dialogs::show_message(&self.window, item.label(), &why),
+        }
+    }
+
+    /// Asks for numbers, previews the code they make, and inserts it.
+    fn generate(
+        self: &Rc<Self>,
+        title: &str,
+        message: &str,
+        fields: &[(&str, i32)],
+        make: impl Fn(&[i32]) -> Result<String, String> + 'static,
+        after: impl Fn(&Board, &[i32]) + 'static,
+    ) {
+        let board = self.clone();
+        dialogs::generator(
+            &self.window,
+            title,
+            message,
+            fields,
+            make,
+            move |code, values| {
+                board.insert_code(&code);
+                after(&board, &values);
+            },
+        );
+    }
+
+    fn aim_loop(self: &Rc<Self>) {
+        self.generate(
+            "Insert Aim Loop",
+            "Aims all round the circle, twelve directions at a time.",
+            &[("Degrees between each check:", 10)],
+            |v| macros::aim_loop(v[0]),
+            |_, _| {},
+        );
+    }
+
+    fn look_routine(self: &Rc<Self>) {
+        self.generate(
+            "Insert Look Routine",
+            "Looks either side of the turret, further each time.",
+            &[("Degrees between each check:", 3), ("Max look value:", 24)],
+            |v| macros::look_routine(v[0], v[1]),
+            |_, _| {},
+        );
+    }
+
+    fn custom_aim_loop(self: &Rc<Self>) {
+        let end = self.custom_aim_end.get();
+        self.generate(
+            "Insert Custom Aim Loop",
+            "Aims from one angle to another. The next loop starts where this one ends.",
+            &[
+                ("Degrees between each check:", 10),
+                ("From:", end - 10),
+                ("To:", end + 100),
+            ],
+            |v| macros::custom_aim_loop(v[0], v[1], v[2]),
+            |b, v| b.custom_aim_end.set(v[2] - v[0]),
+        );
+    }
+
+    fn animated_aim_loop(self: &Rc<Self>) {
+        let processor = i32::from(self.robot.borrow().hardware.processor);
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let rng = RefCell::new(crate::arena::rng::Rng::new(seed));
+        self.generate(
+            "Insert Animated Aim Loop",
+            "An aim loop that switches from icon 2 to 9 as it goes.",
+            &[
+                ("Degrees between each check:", 10),
+                ("Chronons per icon (1–5, lower is faster):", 4),
+            ],
+            move |v| {
+                macros::animated_aim_loop(v[0], v[1], processor, || {
+                    (360.0 * rng.borrow_mut().next_f64()) as i32
+                })
+            },
+            |_, _| {},
+        );
+    }
+
+    fn edge_limits(self: &Rc<Self>) {
+        self.generate(
+            "Set Edge Interrupts Limits",
+            "How near the edges would you like your robot to go?",
+            &[("Distance from the edges:", 15)],
+            |v| Ok(macros::edge_limits(v[0])),
+            |_, _| {},
+        );
+    }
+
+    fn always_start_at(self: &Rc<Self>) {
+        let xy = match self.start_xy.get() {
+            0 => 200,
+            n => n / 2,
+        };
+        self.start_xy.set(xy);
+        self.generate(
+            "Debugging - Always start at x,y",
+            "Drives the robot to this point at the start of each battle.",
+            &[("X position:", xy), ("Y position:", xy)],
+            |v| Ok(macros::always_start_at(v[0], v[1])),
+            |_, _| {},
+        );
+    }
+
+    /// One of the custom macros: the file's text goes in as it is.
+    fn insert_macro_file(&self, path: &std::path::Path) {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+                self.insert_code(&text);
+            }
+            Err(e) => {
+                dialogs::show_message(&self.window, "Could not read the macro", &e.to_string())
+            }
+        }
+    }
+
     fn count_instructions(&self) {
         let n = compiler::count_instructions(&self.selected_text());
         self.status.set_text(&format!(
@@ -440,6 +614,8 @@ pub fn create_drafting_board(
     toolbar.set_margin_bottom(10);
     let edit_menu_btn = gtk::MenuButton::builder().label("Edit").build();
     let options_menu_btn = gtk::MenuButton::builder().label("Options").build();
+    let macros_menu_btn = gtk::MenuButton::builder().label("Macros").build();
+    let beginners_menu_btn = gtk::MenuButton::builder().label("Beginners").build();
     let compile_btn = gtk::Button::with_label("Compile");
     let compile_close_btn = gtk::Button::with_label("Compile & Close");
     let cancel_btn = gtk::Button::with_label("Cancel");
@@ -448,6 +624,8 @@ pub fn create_drafting_board(
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
     for w in [
         edit_menu_btn.upcast_ref::<gtk::Widget>(),
+        macros_menu_btn.upcast_ref(),
+        beginners_menu_btn.upcast_ref(),
         options_menu_btn.upcast_ref(),
         compile_btn.upcast_ref(),
         compile_close_btn.upcast_ref(),
@@ -557,6 +735,8 @@ pub fn create_drafting_board(
         recolour_timer: RefCell::default(),
         font_css,
         discard: Cell::new(false),
+        custom_aim_end: Cell::new(0),
+        start_xy: Cell::new(0),
     });
     board.apply_font();
     board.recolour();
@@ -579,7 +759,15 @@ pub fn create_drafting_board(
         });
     }
 
-    let (menu, options, shortcuts) = edit_actions(&board);
+    let Menus {
+        edit: menu,
+        options,
+        macros: macros_menu,
+        beginners,
+        shortcuts,
+    } = edit_actions(&board);
+    macros_menu_btn.set_menu_model(Some(&macros_menu));
+    beginners_menu_btn.set_menu_model(Some(&beginners));
     edit_menu_btn.set_menu_model(Some(&menu));
     options_menu_btn.set_menu_model(Some(&options));
     window.add_controller(shortcuts);
@@ -633,7 +821,16 @@ pub fn create_drafting_board(
 
 /// The Edit menu and its shortcuts (VB's, with ⌘ for Ctrl on macOS), as
 /// actions in the window's `board` group.
-fn edit_actions(board: &Rc<Board>) -> (gio::Menu, gio::Menu, gtk::ShortcutController) {
+/// The board's menus and their shortcuts.
+struct Menus {
+    edit: gio::Menu,
+    options: gio::Menu,
+    macros: gio::Menu,
+    beginners: gio::Menu,
+    shortcuts: gtk::ShortcutController,
+}
+
+fn edit_actions(board: &Rc<Board>) -> Menus {
     let group = gio::SimpleActionGroup::new();
     let shortcuts = gtk::ShortcutController::new();
     shortcuts.set_scope(gtk::ShortcutScope::Managed);
@@ -862,7 +1059,130 @@ fn edit_actions(board: &Rc<Board>) -> (gio::Menu, gio::Menu, gtk::ShortcutContro
     }
 
     board.window.insert_action_group("board", Some(&group));
-    (menu, options, shortcuts)
+    // Macros, with VB's shortcuts.
+    let macros_menu = gio::Menu::new();
+    let generators = gio::Menu::new();
+    let r = |f: fn(&Rc<Board>)| -> Box<dyn Fn()> {
+        let board = board.clone();
+        Box::new(move || f(&board))
+    };
+    add(
+        &generators,
+        "aim-loop",
+        "Insert Aim Loop…",
+        Some("<Primary>t"),
+        r(Board::aim_loop),
+    );
+    add(
+        &generators,
+        "look-routine",
+        "Insert Look Routine…",
+        None,
+        r(Board::look_routine),
+    );
+    add(
+        &generators,
+        "custom-aim-loop",
+        "Insert Custom Aim Loop…",
+        None,
+        r(Board::custom_aim_loop),
+    );
+    add(
+        &generators,
+        "animated-aim-loop",
+        "Insert Animated Aim Loop…",
+        None,
+        r(Board::animated_aim_loop),
+    );
+    add(
+        &generators,
+        "edge-limits",
+        "Set Edge Interrupts Limits to…",
+        Some("<Primary>e"),
+        r(Board::edge_limits),
+    );
+    macros_menu.append_section(None, &generators);
+    let debugging = gio::Menu::new();
+    add(
+        &debugging,
+        "dead-loop",
+        "Debugging - Insert Dead Loop",
+        Some("<Primary>d"),
+        b(|b| b.insert_code(macros::dead_loop(&b.text()))),
+    );
+    add(
+        &debugging,
+        "start-at",
+        "Debugging - Always start at x,y…",
+        None,
+        r(Board::always_start_at),
+    );
+    for (name, label, accel, code) in macros::SNIPPETS {
+        let board = board.clone();
+        add(
+            &debugging,
+            name,
+            label,
+            Some(accel),
+            Box::new(move || board.insert_code(code)),
+        );
+    }
+    let history = gio::Menu::new();
+    for (n, label, _) in macros::HISTORY {
+        let board = board.clone();
+        add(
+            &history,
+            &format!("history-{n}"),
+            &format!("Set History to {label}"),
+            None,
+            Box::new(move || board.insert_code(&macros::history(n))),
+        );
+    }
+    debugging.append_submenu(Some("History"), &history);
+    macros_menu.append_section(None, &debugging);
+    let files = gio::Menu::new();
+    let keys = ["F6", "F7", "F8", "F9", "F11", "F12"];
+    let dir = crate::ui::main_window::get_resources_path().join("macros");
+    for (i, (name, path)) in macros::macro_files(&dir).into_iter().enumerate() {
+        let board = board.clone();
+        add(
+            &files,
+            &format!("macro-{i}"),
+            &name,
+            Some(keys[i]),
+            Box::new(move || board.insert_macro_file(&path)),
+        );
+    }
+    macros_menu.append_section(None, &files);
+
+    let beginners = gio::Menu::new();
+    let about = gio::Menu::new();
+    let steps = gio::Menu::new();
+    for item in Beginner::ALL {
+        let board = board.clone();
+        let section = if item == Beginner::About {
+            &about
+        } else {
+            &steps
+        };
+        add(
+            section,
+            item.action_name(),
+            item.label(),
+            None,
+            Box::new(move || board.beginner(item)),
+        );
+    }
+    beginners.append_section(None, &about);
+    beginners.append_section(None, &steps);
+
+    Menus {
+        edit: menu,
+        options,
+        macros: macros_menu,
+        beginners,
+        shortcuts,
+    }
 }
 
 /// Recolours (after a pause) whenever the text changes.

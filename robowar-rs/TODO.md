@@ -163,7 +163,8 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
   (Options menu; closing the board saves the code and cursor, compiling if
   Auto Compile is on, as VB's `SkrivKoden` does)
 - [ ] Robot Settings menu: RoboTalk / C Robot, Recompile Lock toggle
-- [ ] Macros menu (load from `resources/macros/`) and Beginners menu
+- [x] Macros menu (load from `resources/macros/`) and Beginners menu
+  (the generators ask for their numbers in one dialog with a live preview)
 
 ### Icon Factory (§11)
 - [ ] 10 icon slots (Standard, Shield, Death, Collision, Block, Hit, 6–9) read from and written to `.rwr`
