@@ -8,6 +8,7 @@ pub mod hardware;
 pub mod history_window;
 pub mod icon_factory;
 pub mod main_window;
+pub mod pixel_editor;
 pub mod recording_studio;
 pub mod stations;
 pub mod test_robot;

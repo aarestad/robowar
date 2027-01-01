@@ -13,6 +13,7 @@ use crate::arena::robot::{Robot, RobotHardware, SLOTS};
 use crate::icon::{ICON_SIZE, Icon, decode_ico, encode_ico, icon_from_image};
 use crate::ui::arena_view::surface;
 use crate::ui::dialogs;
+use crate::ui::pixel_editor::create_pixel_editor;
 use crate::ui::stations::{self, Station, Switch};
 
 type Icons = [Option<Vec<u8>>; SLOTS];
@@ -80,9 +81,9 @@ impl Factory {
         self.redraw();
         let name = SLOT_NAMES[slot];
         let what = if self.icons.borrow()[slot].is_some() {
-            "Copy, cut or delete it, or paste or import another in its place."
+            "Copy, cut or delete it, edit its pixels, or paste or import another in its place."
         } else {
-            "Empty: paste or import an icon here."
+            "Empty: paste or import an icon here, or draw one with Edit Pixels."
         };
         self.status.set_text(&format!("{name} selected. {what}"));
     }
@@ -265,6 +266,26 @@ impl Factory {
         );
     }
 
+    /// Opens the pixel editor on the selected slot (empty slots start
+    /// blank); OK puts the result back, undoably.
+    fn edit_pixels(self: &Rc<Self>) {
+        let slot = self.selected.get();
+        let icon = self.selected_icon();
+        let me = Rc::downgrade(self);
+        create_pixel_editor(
+            &self.window,
+            &format!("Edit Icon {slot}: {}", SLOT_NAMES[slot]),
+            icon.as_deref(),
+            move |edited| {
+                let Some(me) = me.upgrade() else { return };
+                me.selected.set(slot);
+                me.set_selected(edited);
+                me.select(slot);
+            },
+        )
+        .present();
+    }
+
     fn save_and_close(&self) {
         self.done.set(true);
         if self.changed() {
@@ -381,6 +402,11 @@ pub fn create_icon_factory(
         "export",
         "Save the selected icon as an .ico file (⌘⇧S)",
     );
+    tool(
+        "Edit Pixels…",
+        "edit-pixels",
+        "Draw the selected icon pixel by pixel (⌘E, or double-click it)",
+    );
     main_box.append(&toolbar);
 
     let grid = gtk::Grid::builder()
@@ -478,9 +504,12 @@ pub fn create_icon_factory(
         });
         let click = gtk::GestureClick::new();
         let weak = Rc::downgrade(&factory);
-        click.connect_pressed(move |_, _, _, _| {
+        click.connect_pressed(move |_, presses, _, _| {
             if let Some(f) = weak.upgrade() {
                 f.select(slot);
+                if presses == 2 {
+                    f.edit_pixels();
+                }
             }
         });
         area.add_controller(click);
@@ -508,7 +537,7 @@ pub fn create_icon_factory(
     shortcuts.set_scope(gtk::ShortcutScope::Managed);
     // (name, shortcuts, what it does)
     type Action = (&'static str, &'static [&'static str], fn(&Rc<Factory>));
-    let actions: [Action; 7] = [
+    let actions: [Action; 8] = [
         ("cut", &["<Primary>x"], |f| f.cut()),
         ("copy", &["<Primary>c"], |f| {
             f.copy();
@@ -518,6 +547,7 @@ pub fn create_icon_factory(
         ("undo", &["<Primary>z"], |f| f.undo()),
         ("import", &["<Primary>o"], Factory::import),
         ("export", &["<Primary><Shift>s"], Factory::export),
+        ("edit-pixels", &["<Primary>e"], Factory::edit_pixels),
     ];
     for (name, accels, run) in actions {
         let action = gio::SimpleAction::new(name, None);

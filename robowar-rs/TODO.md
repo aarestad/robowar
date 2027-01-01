@@ -174,7 +174,7 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 - [x] Cut / Copy / Paste / Clear, with multi-level Undo; Import (`.ico` or
   any picture) and Export (`.ico`). Pasted pictures become 32×32 24-bit
   icons, white edges see-through as in VB's `WriteIco`
-- [ ] Optional: a 32×32 pixel editor (the tutorial describes one; VB never had it)
+- [x] A 32×32 pixel editor (the tutorial describes one; VB never had it): Edit Pixels… (⌘E, or double-click a slot) draws the selected icon at 14× with Pencil, Fill and Pick tools, a colour chooser and the 16 Windows colours, right button to erase, Undo, flips and Clear, and previews at 1× and 2×; OK puts it back in the slot, undoably
 - [x] Wire it into the main window (the Icons button)
 
 ### Recording Studio (§12)
