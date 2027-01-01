@@ -214,8 +214,8 @@ way and checks they end exactly as if run straight through.
 ## P8: Other
 
 - [ ] Legacy `.RWR` format converter (`Convert`, `Inst2MagicNumber`), if any robots still need it
-- [ ] Verify the `.cfg` byte offsets in `config/mod.rs` against `MainWindow.frm` (the VB `Put` positions are 1-based too)
-- [ ] Remove dead UI scaffolding (`file_dialog.rs` mock windows; use `gtk::FileDialog`)
+- [x] Verify the `.cfg` byte offsets in `config/mod.rs` against `MainWindow.frm`: the positions were right, but were read 0-based (VB's are 1-based), and the three `Integer` fields (3250, 3500, 9000) were read as 4 bytes. Fixed, tested against VB's layout, and `resources/MainPrefs.json` regenerated from RoboWar 5's `MainPrefs.cfg` (it had a speed constant of 5.8e-39 and battle speed 0)
+- [x] Remove dead UI scaffolding: `file_dialog.rs` and `creating_log.rs` (VB's log progress window) were unused; every file chooser is `gtk::FileDialog`. The crate builds without warnings now
 - [ ] Passwords: VB never implemented them; decide whether to drop them
 
 ## Testing

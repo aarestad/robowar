@@ -69,45 +69,44 @@ impl Default for Preferences {
     }
 }
 
-pub fn read_bool(file: &mut File, offset: u64) -> Result<bool, ConfigError> {
-    let mut buffer = [0u8; 2];
-    file.seek(SeekFrom::Start(offset))?;
-    match file.read_exact(&mut buffer) {
-        Ok(()) => {
-            let value = u16::from_le_bytes(buffer);
-            Ok(value != 0)
-        }
-        Err(_) => Ok(false),
-    }
+/// Reads `N` bytes at VB position `position`. VB's binary `Get` counts
+/// bytes from 1, so `Get 7, 1000` reads from the 1000th byte, at offset
+/// 999. `None` if the file is too short.
+fn read_at<const N: usize>(file: &mut File, position: u64) -> Result<Option<[u8; N]>, ConfigError> {
+    let mut buffer = [0u8; N];
+    file.seek(SeekFrom::Start(position.saturating_sub(1)))?;
+    Ok(file.read_exact(&mut buffer).ok().map(|()| buffer))
 }
 
-pub fn read_i32(file: &mut File, offset: u64) -> Result<i32, ConfigError> {
-    let mut buffer = [0u8; 4];
-    file.seek(SeekFrom::Start(offset))?;
-    match file.read_exact(&mut buffer) {
-        Ok(()) => Ok(i32::from_le_bytes(buffer)),
-        Err(_) => Ok(0),
-    }
+/// A VB `Boolean` (2 bytes, -1 for true).
+pub fn read_bool(file: &mut File, position: u64) -> Result<bool, ConfigError> {
+    Ok(read_at::<2>(file, position)?.is_some_and(|b| i16::from_le_bytes(b) != 0))
 }
 
-pub fn read_u8(file: &mut File, offset: u64) -> Result<u8, ConfigError> {
-    let mut buffer = [0u8; 1];
-    file.seek(SeekFrom::Start(offset))?;
-    match file.read_exact(&mut buffer) {
-        Ok(()) => Ok(buffer[0]),
-        Err(_) => Ok(0),
-    }
+/// A VB `Integer` (2 bytes).
+pub fn read_i16(file: &mut File, position: u64) -> Result<i16, ConfigError> {
+    Ok(read_at::<2>(file, position)?.map_or(0, i16::from_le_bytes))
 }
 
-pub fn read_f32(file: &mut File, offset: u64) -> Result<f32, ConfigError> {
-    let mut buffer = [0u8; 4];
-    file.seek(SeekFrom::Start(offset))?;
-    match file.read_exact(&mut buffer) {
-        Ok(()) => Ok(f32::from_le_bytes(buffer)),
-        Err(_) => Ok(1.0),
-    }
+/// A VB `Long` (4 bytes).
+pub fn read_i32(file: &mut File, position: u64) -> Result<i32, ConfigError> {
+    Ok(read_at::<4>(file, position)?.map_or(0, i32::from_le_bytes))
 }
 
+/// A VB `Byte`.
+pub fn read_u8(file: &mut File, position: u64) -> Result<u8, ConfigError> {
+    Ok(read_at::<1>(file, position)?.map_or(0, |b| b[0]))
+}
+
+/// A VB `Single` (4 bytes); 1.0 if missing.
+pub fn read_f32(file: &mut File, position: u64) -> Result<f32, ConfigError> {
+    Ok(read_at::<4>(file, position)?.map_or(1.0, f32::from_le_bytes))
+}
+
+/// Converts RoboWar 5's `MainPrefs.cfg`. Each field is read at the
+/// position VB's `Get 7, ...` used, with VB's type for it (`YesOrNo As
+/// Boolean`, `valu As Integer`, `Xpos As Integer`, `UltraWarning As Byte`,
+/// `RSpeed As Long`, `TheSpeedConstant As Single`).
 pub fn convert_cfg_to_json(cfg_path: &Path, json_path: &Path) -> Result<Preferences, ConfigError> {
     let mut file = File::open(cfg_path)?;
 
@@ -115,8 +114,8 @@ pub fn convert_cfg_to_json(cfg_path: &Path, json_path: &Path) -> Result<Preferen
         sounds: read_bool(&mut file, 1000)?,
         scoring_system: read_bool(&mut file, 2500)?,
         chronon_limit: read_bool(&mut file, 3000)?,
-        test_value: read_i32(&mut file, 3250)?,
-        tournament_value: read_i32(&mut file, 3500)?,
+        test_value: read_i16(&mut file, 3250)?.into(),
+        tournament_value: read_i16(&mut file, 3500)?.into(),
         drafting_board_window_state: read_bool(&mut file, 4000)?,
         main_window_window_state: read_bool(&mut file, 4500)?,
         move_and_shoot: read_bool(&mut file, 5000)?,
@@ -125,12 +124,14 @@ pub fn convert_cfg_to_json(cfg_path: &Path, json_path: &Path) -> Result<Preferen
         first_time_startup: read_bool(&mut file, 7000)?,
         ultra_warning: read_u8(&mut file, 7500)?,
         auto_recompile: read_bool(&mut file, 8000)?,
-        debugger_window_x: read_i32(&mut file, 9000)?,
+        debugger_window_x: read_i16(&mut file, 9000)?.into(),
         print_instruction_numbers: read_bool(&mut file, 10000)?,
         syntax_coloring: read_bool(&mut file, 10500)?,
         battle_speed: read_i32(&mut file, 11000)?,
         change_resolution: read_bool(&mut file, 12000)?,
         speed_constant: read_f32(&mut file, 12500)?,
+        // VB stopped reading and writing this one (its Get and Put at 13000
+        // are commented out), but its files still hold it.
         auto_no_sound: read_bool(&mut file, 13000)?,
         draft_font: None,
     };
@@ -192,6 +193,37 @@ mod tests {
     }
 
     #[test]
+    fn cfg_fields_are_read_at_vbs_one_based_positions() {
+        let dir = temp_dir("cfg-positions");
+        let mut bytes = vec![0u8; 13001];
+        // VB position p is offset p - 1.
+        let mut put = |position: usize, data: &[u8]| {
+            bytes[position - 1..position - 1 + data.len()].copy_from_slice(data);
+        };
+        put(1000, &(-1i16).to_le_bytes()); // sounds
+        put(3500, &(-1i16).to_le_bytes()); // tournament ask, an Integer
+        put(3502, &[0x7f, 0x7f]); // whatever follows isn't part of it
+        put(7000, &0i16.to_le_bytes()); // first time startup: no
+        put(7002, &[0x40]); // just past it
+        put(7500, &[250]); // ultra warning
+        put(9000, &9945i16.to_le_bytes()); // debugger x
+        put(11000, &3i32.to_le_bytes()); // battle speed
+        put(12500, &1.5f32.to_le_bytes()); // speed constant
+        let cfg = dir.join("MainPrefs.cfg");
+        fs::write(&cfg, &bytes).unwrap();
+        let prefs = convert_cfg_to_json(&cfg, &dir.join("out.json")).unwrap();
+        assert!(prefs.sounds);
+        assert_eq!(prefs.tournament_value, -1);
+        assert!(!prefs.first_time_startup);
+        assert_eq!(prefs.ultra_warning, 250);
+        assert_eq!(prefs.debugger_window_x, 9945);
+        assert_eq!(prefs.battle_speed, 3);
+        assert_eq!(prefs.speed_constant, 1.5);
+        assert!(!prefs.auto_no_sound);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn test_preferences_default() {
         let prefs = Preferences::default();
         assert!(prefs.sounds);
@@ -210,12 +242,14 @@ mod tests {
         bytes[8..12].copy_from_slice(&2.5f32.to_le_bytes());
         fs::write(&path, &bytes).unwrap();
 
+        // Positions count from 1, as VB's do.
         let mut file = File::open(&path).unwrap();
-        assert!(read_bool(&mut file, 0).unwrap());
-        assert!(!read_bool(&mut file, 12).unwrap());
-        assert_eq!(read_i32(&mut file, 2).unwrap(), -1234);
-        assert_eq!(read_u8(&mut file, 6).unwrap(), 7);
-        assert_eq!(read_f32(&mut file, 8).unwrap(), 2.5);
+        assert!(read_bool(&mut file, 1).unwrap());
+        assert!(!read_bool(&mut file, 13).unwrap());
+        assert_eq!(read_i32(&mut file, 3).unwrap(), -1234);
+        assert_eq!(read_i16(&mut file, 3).unwrap(), -1234);
+        assert_eq!(read_u8(&mut file, 7).unwrap(), 7);
+        assert_eq!(read_f32(&mut file, 9).unwrap(), 2.5);
     }
 
     #[test]
@@ -262,7 +296,8 @@ mod tests {
         let dir = temp_dir("convert");
         let cfg = dir.join("MainPrefs.cfg");
         let mut bytes = vec![0u8; 13002];
-        bytes[11000..11004].copy_from_slice(&42i32.to_le_bytes());
+        // VB's position 11000 is offset 10999.
+        bytes[10999..11003].copy_from_slice(&42i32.to_le_bytes());
         fs::write(&cfg, &bytes).unwrap();
 
         let json_path = dir.join("out").join("prefs.json");
