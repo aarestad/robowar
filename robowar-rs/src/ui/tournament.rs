@@ -15,7 +15,7 @@ use gtk4 as gtk;
 use crate::arena::hardware::{self, Points};
 use crate::arena::robot::{Robot, is_robot_file, read_robot_file};
 use crate::tournament::{
-    Class, Rules, Runner, Settings, Status, TEAM_TAG_HELP, TeamFiles, find_teams,
+    Class, Outcome, Plan, Rules, Runner, Settings, Status, TEAM_TAG_HELP, TeamFiles, find_teams,
 };
 use crate::ui::dialogs;
 use crate::ui::tournament_results::create_tournament_results_window;
@@ -23,11 +23,15 @@ use crate::ui::tournament_results::create_tournament_results_window;
 /// Where results go unless the user picks another file (VB: the RoboWar
 /// folder's "Tournament Results.txt").
 pub fn default_results_path() -> PathBuf {
-    let dir = directories::UserDirs::new()
+    documents_dir().join("Tournament Results.txt")
+}
+
+/// The user's Documents folder (or home), where results go by default.
+pub fn documents_dir() -> PathBuf {
+    directories::UserDirs::new()
         .and_then(|d| d.document_dir().map(Path::to_path_buf))
         .or_else(|| directories::UserDirs::new().map(|d| d.home_dir().to_path_buf()))
-        .unwrap_or_default();
-    dir.join("Tournament Results.txt")
+        .unwrap_or_default()
 }
 
 /// A robot entered in the tournament.
@@ -543,7 +547,12 @@ impl Window {
         } else {
             Runner::new(robots, self.settings(), seed)
         };
-        run_with_progress(&self.window, runner, self.results_path.borrow().clone());
+        run_with_progress(
+            &self.window,
+            "Tournament",
+            runner,
+            self.results_path.borrow().clone(),
+        );
     }
 }
 
@@ -562,11 +571,17 @@ fn robot_dialog(title: &str) -> gtk::FileDialog {
         .build()
 }
 
-/// Runs the tournament, showing which battle it is on, with a Stop button;
-/// at the end it saves the results to `results_path` and shows them.
-pub fn run_with_progress(parent: &gtk::Window, runner: Runner, results_path: PathBuf) {
+/// Runs a tournament or test, showing which battle it is on, with a Stop
+/// button; at the end it saves the results to `results_path` and shows
+/// them. `title` names the window.
+pub fn run_with_progress<P: Plan + 'static>(
+    parent: &gtk::Window,
+    title: &str,
+    runner: Runner<P>,
+    results_path: PathBuf,
+) {
     let window = gtk::Window::builder()
-        .title("Tournament")
+        .title(title)
         .transient_for(parent)
         .modal(true)
         .resizable(false)
@@ -579,7 +594,7 @@ pub fn run_with_progress(parent: &gtk::Window, runner: Runner, results_path: Pat
     }
     main_box.set_margin_start(18);
     main_box.set_margin_end(18);
-    let caption = gtk::Label::new(Some("Starting the tournament…"));
+    let caption = gtk::Label::new(Some("Starting…"));
     caption.set_halign(gtk::Align::Start);
     caption.set_width_chars(56);
     caption.set_xalign(0.0);
@@ -591,7 +606,7 @@ pub fn run_with_progress(parent: &gtk::Window, runner: Runner, results_path: Pat
     elapsed.set_halign(gtk::Align::Start);
     elapsed.add_css_class("dim-label");
     main_box.append(&elapsed);
-    let stop = gtk::Button::with_label("Stop Tournament");
+    let stop = gtk::Button::with_label(format!("Stop {title}").as_str());
     stop.set_halign(gtk::Align::End);
     stop.add_css_class("destructive-action");
     main_box.append(&stop);
@@ -604,11 +619,12 @@ pub fn run_with_progress(parent: &gtk::Window, runner: Runner, results_path: Pat
     let started = Instant::now();
     {
         let (window, stopped) = (window.clone(), stopped.clone());
+        let question = format!("Stop the {title}");
         stop.connect_clicked(move |_| {
             let (window, stopped) = (window.clone(), stopped.clone());
             dialogs::confirm(
                 &window.clone(),
-                "Stop the Tournament",
+                &question,
                 "Are you sure?",
                 "Stop",
                 move || {
@@ -656,7 +672,8 @@ pub fn run_with_progress(parent: &gtk::Window, runner: Runner, results_path: Pat
                 let saved = std::fs::write(&results_path, &text)
                     .map(|_| results_path.clone())
                     .map_err(|e| format!("Could not save {}: {e}", results_path.display()));
-                create_tournament_results_window(&parent, &results, &names, &text, saved).present();
+                create_tournament_results_window(&parent, &results.report(&names), &text, saved)
+                    .present();
                 glib::ControlFlow::Break
             }
         }

@@ -453,6 +453,8 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     file_btn.set_menu_model(Some(&file_menu));
     let options_btn = gtk::MenuButton::builder().label("Options").build();
     let tournament_btn = gtk::Button::with_label("Tournament");
+    let test_btn = gtk::Button::with_label("Test Robot");
+    test_btn.set_tooltip_text(Some("Test a robot against chosen opponents"));
     tournament_btn.set_tooltip_text(Some("Run a tournament between robot files"));
     let history_btn = gtk::Button::with_label("History");
     history_btn.set_tooltip_text(Some("Show History: kills and survival points so far"));
@@ -473,6 +475,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         speed_drop.upcast_ref(),
         options_btn.upcast_ref(),
         tournament_btn.upcast_ref(),
+        test_btn.upcast_ref(),
         history_btn.upcast_ref(),
         reset_history_btn.upcast_ref(),
         tutorial_btn.upcast_ref(),
@@ -710,6 +713,40 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
                 move |on| {
                     let mut b = prefs_shared.0.borrow_mut();
                     b.prefs.tournament_value = i32::from(on);
+                    b.save_preferences();
+                },
+            )
+            .present();
+        });
+    }
+    {
+        let shared = shared.clone();
+        let window = window.downgrade();
+        test_btn.connect_clicked(move |_| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            // Start with the selected robot, if it has a file.
+            let (tested, ask) = {
+                let b = shared.0.borrow();
+                let tested = b
+                    .roster
+                    .selected
+                    .and_then(|i| b.roster.entries.get(i))
+                    .and_then(|e| e.path.clone());
+                (tested, b.prefs.test_value != 0)
+            };
+            let prefs_shared = shared.clone();
+            crate::ui::test_robot::create_test_robot_window(
+                &window,
+                tested,
+                get_resources_path().join("robots"),
+                crate::ui::tournament::documents_dir(),
+                get_icons_path(),
+                ask,
+                move |on| {
+                    let mut b = prefs_shared.0.borrow_mut();
+                    b.prefs.test_value = i32::from(on);
                     b.save_preferences();
                 },
             )

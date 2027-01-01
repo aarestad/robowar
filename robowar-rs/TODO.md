@@ -206,10 +206,10 @@ way and checks they end exactly as if run straight through.
 - [x] Tournament runner (`tournament.rs`, `ui/tournament.rs`; Tournament button): duels and group rounds of six, N times each, then the Winners' Circle for the top six of 7 or more; VB's score scaling and ranking; classes Mortal, Titan, Little League, Australian Rules and Custom; hardware point limit, Allow Drones/Lasers/Move and Shoot/−200 Energy, Mac scoring; rule checks with VB's allow-anyway question and fixes; Add Robots/Folder/Samples; results file (ask before overwriting, saved); progress window with Stop. Allow Nearest is left out: VB's did nothing
 - [ ] Tournament log (VB's Print Log; hidden in VB 5)
 - [x] Team tournaments (the Team class): Add Folder finds each master by its `#!!Master\First Servant\Second Servant\` tag and its servants by name (one servant named: it plays twice, as in VB); masters have their own hardware limit (12) and servants theirs (9), with the same rule questions; every team fights every other n times, three robots a side on teams 1 and 2; results list teams by master, in VB's layout. VB kept only each team's last pairing; here every pairing counts
-- [ ] Test Robot harness (one robot against chosen opponents; duels and group rounds; results file)
+- [x] Test Robot harness (`robot_test.rs`, `ui/test_robot.rs`; Test Robot button, starting with the selected robot): one robot duels each chosen opponent, then fights group rounds with five drawn at random; or a team (chosen by its master) fights each opposing team. VB's win record, group scaling and placing, results file and Results window; Move and Shoot and Mac scoring; ask before overwriting (saved). VB dropped the last group round's scores; every round counts here
 - [x] Tournament Results window with real data and Save As
 - [x] Tournament and Results windows in the main window
-- [ ] Test Robot window in the main window
+- [x] Test Robot window in the main window
 
 ## P8: Other
 

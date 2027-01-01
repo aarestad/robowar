@@ -1,5 +1,6 @@
-//! The Tournament Results window (VB's `TournamentResults.frm`): the final
-//! standings, where they were saved, and Save As for another copy.
+//! The results window for tournaments and tests (VB's
+//! `TournamentResults.frm`): the tables, where they were saved, and Save
+//! As for another copy.
 
 use std::path::PathBuf;
 
@@ -7,24 +8,19 @@ use gtk::gio;
 use gtk::prelude::*;
 use gtk4 as gtk;
 
-use crate::tournament::Results;
+use crate::tournament::Report;
 use crate::ui::dialogs;
 
-/// Shows `results` for robots `names`. `text` is the results file's text
-/// (for Save As); `saved` says where it was written, or why it wasn't.
+/// Shows `report`. `text` is the results file's text (for Save As);
+/// `saved` says where it was written, or why it wasn't.
 pub fn create_tournament_results_window(
     parent: &impl IsA<gtk::Window>,
-    results: &Results,
-    names: &[String],
+    report: &Report,
     text: &str,
     saved: Result<PathBuf, String>,
 ) -> gtk::Window {
     let window = gtk::Window::builder()
-        .title(if results.teams {
-            "Team Results"
-        } else {
-            "Tournament Results"
-        })
+        .title(&report.title)
         .transient_for(parent)
         .modal(true)
         .resizable(false)
@@ -37,66 +33,62 @@ pub fn create_tournament_results_window(
     main_box.set_margin_start(18);
     main_box.set_margin_end(18);
 
-    let mut headings = if results.teams {
-        vec!["", "Team", "Score"]
-    } else {
-        vec!["", "Name", "Solo", "Group", "Total"]
-    };
-    if results.has_circle() {
-        headings.extend(["WC Solo", "WC Group", "Final"]);
-    }
-    let grid = gtk::Grid::builder()
-        .row_spacing(6)
-        .column_spacing(18)
-        .build();
-    for (c, h) in headings.iter().enumerate() {
-        let l = gtk::Label::new(None);
-        l.set_markup(&format!("<b>{h}</b>"));
-        l.set_halign(if c == 1 {
+    let tables = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    let many = report.sections.len() > 1;
+    let align = |c: usize| {
+        if c == 1 {
             gtk::Align::Start
         } else {
             gtk::Align::End
-        });
-        grid.attach(&l, c as i32, 0, 1, 1);
-    }
-    for (i, s) in results.standings.iter().enumerate() {
-        let y = i as i32 + 1;
-        let mut cells = vec![
-            format!("{}.", i + 1),
-            names.get(s.entry).cloned().unwrap_or_default(),
-        ];
-        if !results.teams {
-            cells.extend([s.solo.to_string(), s.group.to_string()]);
         }
-        cells.push(s.total.to_string());
-        if let Some(c) = s.circle {
-            cells.extend([
-                c.solo.to_string(),
-                c.group.to_string(),
-                c.final_score.to_string(),
-            ]);
-        } else if results.has_circle() {
-            cells.extend([String::new(), String::new(), String::new()]);
+    };
+    for section in &report.sections {
+        let part = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        if many {
+            let heading = gtk::Label::new(Some(&section.heading));
+            heading.add_css_class("title-4");
+            heading.set_halign(gtk::Align::Start);
+            part.append(&heading);
         }
-        let last = cells.len() - 1;
-        for (c, text) in cells.into_iter().enumerate() {
-            let l = gtk::Label::new(Some(&text));
-            l.set_halign(if c == 1 {
-                gtk::Align::Start
-            } else {
-                gtk::Align::End
-            });
-            if c == last || (c == 1 && i == 0) {
-                l.add_css_class("heading");
+        let grid = gtk::Grid::builder()
+            .row_spacing(6)
+            .column_spacing(18)
+            .build();
+        // A rank column, then the section's own.
+        let headings = std::iter::once("").chain(section.columns.iter().map(String::as_str));
+        for (c, h) in headings.enumerate() {
+            let l = gtk::Label::new(None);
+            l.set_markup(&format!("<b>{}</b>", gtk::glib::markup_escape_text(h)));
+            l.set_halign(align(c));
+            grid.attach(&l, c as i32, 0, 1, 1);
+        }
+        for (i, row) in section.rows.iter().enumerate() {
+            let picked = section.highlight == Some(i);
+            let cells = std::iter::once(format!("{}.", i + 1)).chain(row.iter().cloned());
+            for (c, text) in cells.enumerate() {
+                let l = gtk::Label::new(Some(&text));
+                l.set_halign(align(c));
+                if picked {
+                    l.add_css_class("heading");
+                    l.add_css_class("accent");
+                }
+                grid.attach(&l, c as i32, i as i32 + 1, 1, 1);
             }
-            grid.attach(&l, c as i32, y, 1, 1);
         }
+        part.append(&grid);
+        if let Some(footer) = &section.footer {
+            let l = gtk::Label::new(Some(footer));
+            l.add_css_class("heading");
+            l.set_halign(gtk::Align::Start);
+            part.append(&l);
+        }
+        tables.append(&part);
     }
     let scroller = gtk::ScrolledWindow::builder()
-        .child(&grid)
+        .child(&tables)
         .propagate_natural_width(true)
         .propagate_natural_height(true)
-        .max_content_height(480)
+        .max_content_height(520)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
     main_box.append(&scroller);
@@ -128,10 +120,14 @@ pub fn create_tournament_results_window(
     }
     {
         let (window, text) = (window.clone(), text.to_string());
+        let initial = saved
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "Results.txt".into());
         save_as.connect_clicked(move |_| {
             let dialog = gtk::FileDialog::builder()
-                .title("Save Tournament Results")
-                .initial_name("Tournament Results.txt")
+                .title("Save Results")
+                .initial_name(initial.as_str())
                 .modal(true)
                 .build();
             let (parent, text) = (window.clone(), text.clone());

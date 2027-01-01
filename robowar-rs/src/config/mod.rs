@@ -15,7 +15,9 @@ pub struct Preferences {
     pub sounds: bool,
     pub scoring_system: bool,
     pub chronon_limit: bool,
-    pub tournament_rounds: i32,
+    /// The Test Robot window's "Ask before overwriting" (non-zero asks).
+    #[serde(alias = "tournament_rounds")]
+    pub test_value: i32,
     pub tournament_value: i32,
     pub drafting_board_window_state: bool,
     pub main_window_window_state: bool,
@@ -45,7 +47,7 @@ impl Default for Preferences {
             sounds: true,
             scoring_system: true,
             chronon_limit: false,
-            tournament_rounds: 10,
+            test_value: 1,
             tournament_value: 0,
             drafting_board_window_state: true,
             main_window_window_state: true,
@@ -113,7 +115,7 @@ pub fn convert_cfg_to_json(cfg_path: &Path, json_path: &Path) -> Result<Preferen
         sounds: read_bool(&mut file, 1000)?,
         scoring_system: read_bool(&mut file, 2500)?,
         chronon_limit: read_bool(&mut file, 3000)?,
-        tournament_rounds: read_i32(&mut file, 3250)?,
+        test_value: read_i32(&mut file, 3250)?,
         tournament_value: read_i32(&mut file, 3500)?,
         drafting_board_window_state: read_bool(&mut file, 4000)?,
         main_window_window_state: read_bool(&mut file, 4500)?,

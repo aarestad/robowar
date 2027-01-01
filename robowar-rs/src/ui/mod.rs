@@ -12,7 +12,7 @@ pub mod icon_factory;
 pub mod main_window;
 pub mod recording_studio;
 pub mod stations;
-pub mod test_tourney;
+pub mod test_robot;
 pub mod tournament;
 pub mod tournament_results;
 pub mod tutorial;

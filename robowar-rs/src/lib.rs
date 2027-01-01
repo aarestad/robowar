@@ -3,6 +3,7 @@ pub mod audio;
 pub mod config;
 pub mod icon;
 pub mod macros;
+pub mod robot_test;
 pub mod roster;
 pub mod text_search;
 pub mod tournament;
