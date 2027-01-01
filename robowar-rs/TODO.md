@@ -183,14 +183,19 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 
 ## P6: Debugger (§13)
 
-- [ ] Wire `ui/debugger.rs` to the **live** arena (it currently creates its own empty `Arena`, and nothing opens it)
-- [ ] Choose which robot to debug; battle starts paused
-- [ ] Decompiled code with the current instruction, the top of the stack, registers and interrupt state
-- [ ] Step, Chronon, Go (Stop Debugging), Terminate; add Pause and the G/P/C/S keys (VB lacked these)
-- [ ] Break on the `DEBUG` instruction; show the crashing instruction
-- [ ] Deactivate the "Debug" inst toggle (on by default, not saved): when off, a `DEBUG` instruction outside tournaments starts the debugger on that robot (`MainWindow.frm:5825`). Moved here from P4, since it does nothing without the debugger
-- [ ] Pause inside the debugged robot's own turn, as VB does (it keeps its place in the 1..N / N..1 order; VB does not move it to the end)
-- [ ] Repeat and Debug before crash (replay to chronon N)
+The engine's chronon can stop before any instruction of the debugged robot
+and carry on from there (`Arena::advance`); a test steps whole battles this
+way and checks they end exactly as if run straight through.
+
+- [x] Wire `ui/debugger.rs` to the **live** arena (Debug ▸ Debug Selected Robot, ⌘B)
+- [x] Choose which robot to debug; battle starts paused
+- [x] Code with the current instruction (the robot's source when it matches its code, else a listing), the stack, registers, sensor readings and interrupt state
+- [x] Step, Chronon, Go, Stop Debugging, Terminate; Pause and the S/C/G/P keys (VB lacked these)
+- [x] Break on the `DEBUG` instruction; show the crashing instruction
+- [x] Deactivate the "DEBUG" instruction toggle (Debug menu; on by default, not saved): when off, a `DEBUG` instruction outside tournaments starts the debugger on that robot
+- [x] Pause inside the debugged robot's own turn, as VB does (it keeps its place in the 1..N / N..1 order)
+- [x] Repeat and Debug Before Crash (⌘⇧B: replay to chronon N, suggesting the one before the first crash)
+- [ ] Tournaments should ignore `DEBUG` (needs P7's tournament runner)
 
 ## P7: History, tournaments, testing (§4 History, §9)
 

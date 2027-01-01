@@ -25,6 +25,71 @@ use super::scoring::{self, Killer, Outcome};
 use super::sensors::{self, Body, cosine, sine};
 use super::shots::{Shot, ShotKind, Shots, Victim};
 use super::vm::{Register, Vm, VmError, VmErrorKind};
+
+/// Debugging one robot: the battle stops before each of its instructions
+/// from chronon `from_chronon` on (VB's `DebuggedRobot` and
+/// `ChrononStepping`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Debugging {
+    pub robot: usize,
+    pub from_chronon: i32,
+}
+
+/// Why `Arena::advance` stopped part-way through a chronon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pause {
+    /// Before the debugged robot's next instruction, at its `vm.ip`.
+    Instruction,
+    /// The debugged robot can't act this chronon (no energy, or stunned).
+    Frozen,
+    /// The debugged robot crashed; its bug report says where.
+    Crashed,
+}
+
+/// What `Arena::advance` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Advance {
+    /// Finished the chronon.
+    Chronon,
+    /// Stopped for the debugger; the next call carries on from here.
+    Paused(Pause),
+}
+
+/// What the debugged robot's sensors read (VB works these out for the
+/// debugger's display).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Readings {
+    pub range: i32,
+    /// The robot RANGE sees, if any.
+    pub ranging: Option<usize>,
+    pub radar: i32,
+}
+
+/// Where a chronon that stopped for the debugger has got to.
+#[derive(Debug, Clone, Copy, Default)]
+struct Progress {
+    /// The next robot to run, as a position in the running order.
+    next: usize,
+    /// The turn the debugged robot stopped in.
+    turn: Option<Turn>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Turn {
+    /// Instructions charged to the processor budget so far.
+    charged: u32,
+    /// The turn stopped before the instruction at `ip`; don't stop there
+    /// again when it carries on.
+    resumed: bool,
+}
+
+/// Why a run of instructions stopped.
+enum Stop {
+    Done,
+    Pause,
+    /// A `DEBUG` instruction ran.
+    Debug,
+}
 use crate::config::Preferences;
 
 /// Robots within this squared distance of each other are colliding.
@@ -622,6 +687,14 @@ pub struct Arena {
     how_many_left: i32,
     /// The chronon the battle stops at, once it is ending.
     end_at: Option<i32>,
+    /// The robot being debugged, if any.
+    pub debug: Option<Debugging>,
+    /// Whether a `DEBUG` instruction starts the debugger on its robot (the
+    /// inverse of VB's "Deactivate the Debug inst", which is on by
+    /// default).
+    pub debug_instruction: bool,
+    /// How far the current chronon has got, if it stopped for the debugger.
+    progress: Option<Progress>,
 }
 
 impl Default for Arena {
@@ -649,6 +722,9 @@ impl Arena {
             highest_to_lowest: false,
             how_many_left: 0,
             end_at: None,
+            debug: None,
+            debug_instruction: false,
+            progress: None,
         }
     }
 
@@ -717,6 +793,11 @@ impl Arena {
             robot.registers.history = robot.history_backup;
         }
         self.chronon = 0;
+        self.progress = None;
+        // A robot being debugged is stopped from the start.
+        if let Some(d) = &mut self.debug {
+            d.from_chronon = 0;
+        }
         self.signals = [[0; 10]; 3];
         self.shots.clear();
         self.running = true;
@@ -756,13 +837,218 @@ impl Arena {
         starts
     }
 
-    /// Runs one chronon.
+    /// Runs the rest of the current chronon, not stopping for the debugger.
     pub fn step(&mut self) {
+        while let Advance::Paused(_) = self.advance() {}
+    }
+
+    /// Runs the battle until the current chronon ends, or the robot being
+    /// debugged stops it (before each of its instructions, or once a
+    /// chronon when it can't act, or when it crashes). Calling it again
+    /// carries on from where it stopped.
+    pub fn advance(&mut self) -> Advance {
         if !self.running {
-            return;
+            return Advance::Chronon;
         }
-        self.upkeep();
-        self.run_robots();
+        let mut progress = match self.progress.take() {
+            Some(p) => p,
+            None => {
+                self.upkeep();
+                Progress::default()
+            }
+        };
+        let n = self.robots.len();
+        while progress.next < n {
+            let k = progress.next;
+            let i = if self.highest_to_lowest { n - 1 - k } else { k };
+            if let Some(pause) = self.run_turn(i, &mut progress.turn) {
+                if pause != Pause::Instruction {
+                    progress.next += 1;
+                }
+                self.progress = Some(progress);
+                return Advance::Paused(pause);
+            }
+            progress.next += 1;
+        }
+        self.end_chronon();
+        Advance::Chronon
+    }
+
+    /// Whether the current chronon stopped part-way for the debugger.
+    pub fn mid_chronon(&self) -> bool {
+        self.progress.is_some()
+    }
+
+    /// How many instructions the stopped turn has used of its processor
+    /// budget, while a turn is stopped for the debugger.
+    pub fn turn_used(&self) -> Option<u32> {
+        self.progress.and_then(|p| p.turn).map(|t| t.charged)
+    }
+
+    /// Whether the debugger stops before robot `i`'s instructions now.
+    fn pausing_on(&self, i: usize) -> bool {
+        matches!(self.debug, Some(d) if d.robot == i && self.chronon >= d.from_chronon)
+    }
+
+    /// A `DEBUG` instruction by robot `i`: starts the debugger on it if
+    /// nothing is being debugged and `debug_instruction` allows, and is a
+    /// breakpoint if it is already being debugged.
+    fn debug_instruction_ran(&mut self, i: usize) {
+        let chronon = self.chronon;
+        match &mut self.debug {
+            None if self.debug_instruction => {
+                self.debug = Some(Debugging {
+                    robot: i,
+                    from_chronon: chronon,
+                });
+            }
+            Some(d) if d.robot == i => d.from_chronon = d.from_chronon.min(chronon),
+            _ => {}
+        }
+    }
+
+    /// Runs robot `i`'s turn, or the rest of it (`turn`). Returns why it
+    /// stopped for the debugger, if it did; `turn` then holds where.
+    fn run_turn(&mut self, i: usize, turn: &mut Option<Turn>) -> Option<Pause> {
+        let robot = &self.robots[i];
+        // Whether a robot can act is decided when its turn starts: one that
+        // spends its energy part-way through still finishes the turn.
+        if turn.is_none() {
+            if !robot.alive {
+                return None;
+            }
+            if !robot.can_act() {
+                return self.pausing_on(i).then_some(Pause::Frozen);
+            }
+        }
+        let chronon = self.chronon;
+        let speed = robot.processor_speed;
+        let mut t = match turn.take() {
+            Some(t) => t,
+            None => {
+                self.robots[i].registers.start_chronon(chronon);
+                self.with_io(i, |vm, io| vm.begin_chronon(io));
+                Turn {
+                    charged: 0,
+                    resumed: false,
+                }
+            }
+        };
+        loop {
+            let pausing = self.pausing_on(i);
+            let stop = self.with_io(i, |vm, io| {
+                let mut check = pausing && !t.resumed;
+                t.resumed = false;
+                loop {
+                    if t.charged >= speed || !vm.can_run() {
+                        return Stop::Done;
+                    }
+                    if check {
+                        return Stop::Pause;
+                    }
+                    check = pausing;
+                    let done = vm.execute_next(io);
+                    if !done.free {
+                        t.charged += 1;
+                    }
+                    if done.synced {
+                        return Stop::Done;
+                    }
+                    if std::mem::take(&mut vm.action.debug_requested) {
+                        vm.action.breakpoint = false;
+                        return Stop::Debug;
+                    }
+                }
+            });
+            match stop {
+                Stop::Done => break,
+                Stop::Pause => {
+                    t.resumed = true;
+                    *turn = Some(t);
+                    return Some(Pause::Instruction);
+                }
+                Stop::Debug => self.debug_instruction_ran(i),
+            }
+        }
+        let robot = &mut self.robots[i];
+        if let Some(n) = robot.vm.action.set_icon.take() {
+            robot.icon.set_by_code(n);
+        }
+        if let Some(error) = robot.vm.error {
+            let report = BugReport {
+                robot: i,
+                chronon,
+                error,
+            };
+            log::warn!("Robot crashed: {report}");
+            robot.die(chronon, DeathCause::Buggy(report));
+            if self.pausing_on(i) {
+                return Some(Pause::Crashed);
+            }
+        }
+        None
+    }
+
+    /// Runs `f` with robot `i`'s VM and its view of the arena. Its VM and
+    /// registers are moved out while `f` runs, so the sensors can read
+    /// every robot; SIGNALs it sends are queued for its teammates after.
+    fn with_io<R>(&mut self, i: usize, f: impl FnOnce(&mut Vm, &mut ArenaIo) -> R) -> R {
+        let n = self.robots.len();
+        let robots_left = if self.how_many_left == LAST_ONE_STANDING || n < 2 {
+            1
+        } else {
+            self.how_many_left
+        };
+        let mut vm = std::mem::take(&mut self.robots[i].vm);
+        let mut regs = std::mem::take(&mut self.robots[i].registers);
+        let mut io = ArenaIo {
+            me: i,
+            regs: &mut regs,
+            robots: &self.robots,
+            shots: &mut self.shots,
+            signals: &mut self.signals,
+            signalled: Vec::new(),
+            rng: &mut self.rng,
+            robots_left,
+        };
+        let result = f(&mut vm, &mut io);
+        let signalled = std::mem::take(&mut io.signalled);
+        for j in signalled {
+            self.robots[j].vm.interrupts.queue(Interrupt::Signal);
+        }
+        let robot = &mut self.robots[i];
+        robot.vm = vm;
+        robot.registers = regs;
+        result
+    }
+
+    /// What robot `i`'s RANGE and RADAR read now, for the debugger.
+    pub fn readings(&self, i: usize) -> Readings {
+        let mut regs = self.robots[i].registers.clone();
+        let mut shots = self.shots.clone();
+        let mut signals = self.signals;
+        let mut rng = self.rng.clone();
+        let io = ArenaIo {
+            me: i,
+            regs: &mut regs,
+            robots: &self.robots,
+            shots: &mut shots,
+            signals: &mut signals,
+            signalled: Vec::new(),
+            rng: &mut rng,
+            robots_left: 0,
+        };
+        let ranging = io.ranged(false).filter(|&(j, _)| self.robots[j].alive);
+        Readings {
+            range: ranging.map_or(0, |(_, d)| d),
+            ranging: ranging.map(|(j, _)| j),
+            radar: io.radar(),
+        }
+    }
+
+    /// The end of a chronon, once every robot has run: stun counters,
+    /// collision icons, shots, deaths and the chronon count.
+    fn end_chronon(&mut self) {
         for robot in &mut self.robots {
             if robot.stunned > 0 {
                 robot.stunned -= 1;
@@ -806,13 +1092,9 @@ impl Arena {
         self.shots.advance(self.chronon, &mut victims);
     }
 
-    /// Advances the battle by one chronon (used by the debugger).
-    pub fn step_chronon(&mut self) {
-        self.step();
-    }
-
     /// Ends the battle now.
     pub fn finish(&mut self) {
+        self.progress = None;
         if self.running {
             self.running = false;
             self.score();
@@ -925,58 +1207,6 @@ impl Arena {
     }
 
     /// Step 2: each robot runs its code.
-    fn run_robots(&mut self) {
-        let n = self.robots.len();
-        for k in 0..n {
-            let i = if self.highest_to_lowest { n - 1 - k } else { k };
-            if !self.robots[i].alive || !self.robots[i].can_act() {
-                continue;
-            }
-            let chronon = self.chronon;
-            let robots_left = if self.how_many_left == LAST_ONE_STANDING || n < 2 {
-                1
-            } else {
-                self.how_many_left
-            };
-            // Move the robot's VM and registers out, so the sensors can read
-            // every robot while it runs.
-            let mut vm = std::mem::take(&mut self.robots[i].vm);
-            let mut regs = std::mem::take(&mut self.robots[i].registers);
-            regs.start_chronon(chronon);
-            let speed = self.robots[i].processor_speed;
-            let mut io = ArenaIo {
-                me: i,
-                regs: &mut regs,
-                robots: &self.robots,
-                shots: &mut self.shots,
-                signals: &mut self.signals,
-                signalled: Vec::new(),
-                rng: &mut self.rng,
-                robots_left,
-            };
-            vm.run_chronon(speed, &mut io);
-            let signalled = std::mem::take(&mut io.signalled);
-            for j in signalled {
-                self.robots[j].vm.interrupts.queue(Interrupt::Signal);
-            }
-            let robot = &mut self.robots[i];
-            robot.vm = vm;
-            robot.registers = regs;
-            if let Some(n) = robot.vm.action.set_icon.take() {
-                robot.icon.set_by_code(n);
-            }
-            if let Some(error) = robot.vm.error {
-                let report = BugReport {
-                    robot: i,
-                    chronon,
-                    error,
-                };
-                log::warn!("Robot crashed: {report}");
-                robot.die(chronon, DeathCause::Buggy(report));
-            }
-        }
-    }
-
     /// End-of-battle scoring (VB's `Peace`, `KillPoints` and
     /// `RewardPoints`). A repeat keeps its HISTORY writes but scores nothing.
     fn score(&mut self) {
@@ -2142,5 +2372,233 @@ mod tests {
         });
         assert!(arena.standard_scoring && !arena.chronon_limit);
         assert!(arena.move_and_shoot && arena.overloading);
+    }
+
+    fn i(instruction: Instruction) -> i16 {
+        instruction.to_magic()
+    }
+
+    fn sample_arena(seed: u32) -> Arena {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/robots");
+        let mut arena = Arena::new();
+        for name in [
+            "Zolad Alive.RWR",
+            "CHANGER 2.RWR",
+            "JEST.ALT.RWR",
+            "5 drop 5.RWR",
+        ] {
+            arena.add_robot(&crate::arena::robot::read_robot_file(&dir.join(name)).unwrap());
+        }
+        arena.start_with_seed(seed);
+        arena
+    }
+
+    /// Everything about a battle the debugger must not change.
+    fn battle_summary(arena: &Arena) -> String {
+        let robots: Vec<String> = arena
+            .robots
+            .iter()
+            .map(|r| {
+                format!(
+                    "{:?} {:?} {:?} {} {:?} {}",
+                    r.registers, r.death, r.vm.stack, r.vm.ip, r.history, r.score
+                )
+            })
+            .collect();
+        format!(
+            "{} {:?} {:?}\n{}",
+            arena.chronon,
+            arena.winner,
+            arena.shots,
+            robots.join("\n")
+        )
+    }
+
+    #[test]
+    fn stopping_for_the_debugger_does_not_change_the_battle() {
+        for seed in [1, 7, 99] {
+            let mut plain = sample_arena(seed);
+            let mut debugged = sample_arena(seed);
+            debugged.debug = Some(Debugging {
+                robot: 1,
+                from_chronon: 0,
+            });
+            let mut pauses = 0;
+            while plain.running {
+                plain.step();
+                loop {
+                    match debugged.advance() {
+                        Advance::Chronon => break,
+                        Advance::Paused(_) => pauses += 1,
+                    }
+                }
+                assert_eq!(
+                    battle_summary(&plain),
+                    battle_summary(&debugged),
+                    "seed {seed}"
+                );
+            }
+            assert!(!debugged.running);
+            assert!(pauses > 100, "seed {seed}: {pauses} pauses");
+        }
+    }
+
+    #[test]
+    fn the_debugger_stops_before_each_instruction() {
+        // 1 DROP 2 DROP 0 JUMP, five instructions a chronon.
+        let code = [
+            1,
+            i(Instruction::Drop),
+            2,
+            i(Instruction::Drop),
+            0,
+            i(Instruction::Jump),
+        ];
+        let mut arena = arena(&[robot(&code, 5), robot(&code, 5)]);
+        arena.debug = Some(Debugging {
+            robot: 1,
+            from_chronon: 0,
+        });
+        let mut ips = Vec::new();
+        loop {
+            match arena.advance() {
+                Advance::Paused(Pause::Instruction) => {
+                    assert!(arena.mid_chronon());
+                    ips.push(arena.robots[1].vm.ip);
+                }
+                Advance::Paused(p) => panic!("{p:?}"),
+                Advance::Chronon => break,
+            }
+        }
+        assert_eq!(ips, [0, 1, 2, 3, 4]);
+        assert!(!arena.mid_chronon());
+        assert_eq!(arena.chronon, 1);
+        // Stepping a chronon at a time: no stops until `from_chronon`.
+        arena.debug = Some(Debugging {
+            robot: 1,
+            from_chronon: 3,
+        });
+        assert_eq!(arena.advance(), Advance::Chronon);
+        assert_eq!(arena.advance(), Advance::Chronon);
+        assert_eq!(arena.advance(), Advance::Paused(Pause::Instruction));
+        assert_eq!(arena.chronon, 3);
+        // 15 instructions round a 6-instruction loop.
+        assert_eq!(arena.robots[1].vm.ip, 3);
+    }
+
+    #[test]
+    fn debug_instructions_start_the_debugger_only_when_allowed() {
+        // DEBUG 1 DROP 0 JUMP
+        let code = [
+            i(Instruction::Debug),
+            1,
+            i(Instruction::Drop),
+            0,
+            i(Instruction::Jump),
+        ];
+        let mut arena = arena(&[robot(&code, 5), robot(&[0, i(Instruction::Jump)], 5)]);
+        arena.step();
+        assert_eq!(arena.debug, None);
+        arena.debug_instruction = true;
+        // The robot stops at the instruction after DEBUG.
+        assert_eq!(arena.advance(), Advance::Paused(Pause::Instruction));
+        assert_eq!(
+            arena.debug,
+            Some(Debugging {
+                robot: 0,
+                from_chronon: 1
+            })
+        );
+        assert_eq!(arena.robots[0].vm.ip, 1);
+        // A DEBUG in the debugged robot stops a chronon-at-a-time run (in
+        // the next chronon, when it comes round again).
+        arena.debug = Some(Debugging {
+            robot: 0,
+            from_chronon: 100,
+        });
+        assert_eq!(arena.advance(), Advance::Chronon);
+        assert_eq!(arena.advance(), Advance::Paused(Pause::Instruction));
+        assert_eq!(arena.robots[0].vm.ip, 1);
+        assert_eq!(arena.debug.unwrap().from_chronon, 2);
+    }
+
+    #[test]
+    fn the_debugger_stops_for_frozen_and_crashed_robots() {
+        let mut arena = arena(&[
+            robot(&[0, i(Instruction::Jump)], 5),
+            robot(&[0, i(Instruction::Jump)], 5),
+        ]);
+        arena.debug = Some(Debugging {
+            robot: 0,
+            from_chronon: 0,
+        });
+        arena.robots[0].stunned = 2;
+        assert_eq!(arena.advance(), Advance::Paused(Pause::Frozen));
+        assert_eq!(arena.advance(), Advance::Chronon);
+        // 1 0 / divides by zero.
+        let mut arena = arena_with_crash();
+        arena.debug = Some(Debugging {
+            robot: 0,
+            from_chronon: 0,
+        });
+        let mut last = None;
+        while let Advance::Paused(p) = arena.advance() {
+            last = Some(p);
+        }
+        assert_eq!(last, Some(Pause::Crashed));
+        assert!(arena.robots[0].bug().is_some());
+    }
+
+    #[test]
+    fn a_repeat_can_stop_at_a_chosen_chronon() {
+        // Two copies of the same battle, each fought to chronon 40 and
+        // ended, then repeated: one plainly, one stopped for the debugger
+        // at chronon 40 (Repeat and Debug Before Crash).
+        let mut plain = sample_arena(5);
+        let mut debugged = sample_arena(5);
+        for arena in [&mut plain, &mut debugged] {
+            for _ in 0..40 {
+                arena.step();
+            }
+            arena.finish();
+            arena.repeat();
+        }
+        debugged.debug = Some(Debugging {
+            robot: 2,
+            from_chronon: 40,
+        });
+        let mut stops = 0;
+        while debugged.chronon <= 40 {
+            match debugged.advance() {
+                Advance::Chronon => plain.step(),
+                Advance::Paused(_) => {
+                    stops += 1;
+                    assert_eq!(debugged.chronon, 40);
+                }
+            }
+        }
+        assert!(stops > 0);
+        assert_eq!(battle_summary(&plain), battle_summary(&debugged));
+    }
+
+    fn arena_with_crash() -> Arena {
+        let crash = [1, 0, i(Instruction::Division)];
+        arena(&[robot(&crash, 5), robot(&[0, i(Instruction::Jump)], 5)])
+    }
+
+    #[test]
+    fn readings_match_what_the_robot_recalls() {
+        let mut arena = arena(&[
+            robot(&[0, i(Instruction::Jump)], 5),
+            robot(&[0, i(Instruction::Jump)], 5),
+        ]);
+        put(&mut arena, 0, 100, 150);
+        put(&mut arena, 1, 200, 150);
+        arena.robots[0].registers.aim = 90;
+        let r = arena.readings(0);
+        assert_eq!(r.ranging, Some(1));
+        assert!(r.range > 0);
+        arena.robots[0].registers.aim = 270;
+        assert_eq!(arena.readings(0).ranging, None);
     }
 }

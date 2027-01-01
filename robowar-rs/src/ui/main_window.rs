@@ -10,12 +10,13 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 use gtk4 as gtk;
 
-use crate::arena::engine::Arena;
+use crate::arena::engine::{Advance, Arena, Debugging, Pause};
 use crate::arena::robot::load_sample_robots;
 use crate::config::{Preferences, load_preferences, save_preferences};
 use crate::roster::{self, Entry, Roster};
 use crate::ui::about::create_about_window;
 use crate::ui::arena_view::{self, RobotIcons};
+use crate::ui::debugger::{self, DebuggerWindow};
 use crate::ui::dialogs;
 use crate::ui::drafting_board::create_drafting_board;
 use crate::ui::hardware::create_hardware_window;
@@ -162,6 +163,14 @@ struct Battle {
     fought: bool,
     repeat: bool,
     timer: Option<glib::SourceId>,
+    /// The debugger, while it is open.
+    debugger: Option<Rc<DebuggerWindow>>,
+    /// Why the battle stopped for the debugger, if it did.
+    pause: Option<Pause>,
+    /// Whether a DEBUG instruction starts the debugger (the inverse of
+    /// "Deactivate the DEBUG Instruction", which is on by default and not
+    /// saved, as in VB).
+    debug_instruction: bool,
     /// Chronons since `rate_since`, for the chronons-per-second readout.
     rate_count: u32,
     rate_since: Instant,
@@ -174,6 +183,12 @@ impl Battle {
         let teams: Vec<u8> = self.arena.robots.iter().map(|r| r.team).collect();
         self.arena = Arena::new();
         self.arena.apply_preferences(&self.prefs);
+        self.arena.debug_instruction = self.debug_instruction;
+        // The robots may have changed: stop debugging.
+        self.pause = None;
+        if let Some(d) = self.debugger.take() {
+            d.close_quietly();
+        }
         for (i, robot) in self.roster.robots().enumerate() {
             self.arena.add_robot(robot);
             self.arena.robots[i].team = teams.get(i).copied().unwrap_or(0);
@@ -238,6 +253,52 @@ struct View {
     hardware_btn: gtk::Button,
     icons_btn: gtk::Button,
     file: FileActions,
+    debug: DebugActions,
+    window: glib::WeakRef<gtk::ApplicationWindow>,
+}
+
+/// The Debug menu's actions.
+struct DebugActions {
+    robot: gio::SimpleAction,
+    before_crash: gio::SimpleAction,
+    deactivate: gio::SimpleAction,
+}
+
+impl DebugActions {
+    fn new(window: &gtk::ApplicationWindow, app: &gtk::Application) -> (Self, gio::Menu) {
+        let menu = gio::Menu::new();
+        let robot = gio::SimpleAction::new("debug-robot", None);
+        let before_crash = gio::SimpleAction::new("debug-before-crash", None);
+        let deactivate =
+            gio::SimpleAction::new_stateful("deactivate-debug", None, &true.to_variant());
+        for a in [&robot, &before_crash, &deactivate] {
+            window.add_action(a);
+        }
+        let main = gio::Menu::new();
+        main.append(Some("Debug Selected Robot"), Some("win.debug-robot"));
+        main.append(
+            Some("Repeat and Debug Before Crash…"),
+            Some("win.debug-before-crash"),
+        );
+        menu.append_section(None, &main);
+        let option = gio::Menu::new();
+        option.append(
+            Some("Deactivate the DEBUG Instruction"),
+            Some("win.deactivate-debug"),
+        );
+        menu.append_section(None, &option);
+        // VB's ^B and ^C (^C is Copy here).
+        app.set_accels_for_action("win.debug-robot", &["<primary>b"]);
+        app.set_accels_for_action("win.debug-before-crash", &["<primary><shift>b"]);
+        (
+            Self {
+                robot,
+                before_crash,
+                deactivate,
+            },
+            menu,
+        )
+    }
 }
 
 /// RoboWar 5's File menu, as window actions.
@@ -306,6 +367,9 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         fought: false,
         repeat: false,
         timer: None,
+        debugger: None,
+        pause: None,
+        debug_instruction: false,
         rate_count: 0,
         rate_since: Instant::now(),
         rate: 0,
@@ -334,6 +398,11 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     );
     let file_btn = gtk::MenuButton::builder().label("File").build();
     let (file_actions, file_menu) = FileActions::new(&window, app);
+    let (debug_actions, debug_menu) = DebugActions::new(&window, app);
+    let debug_btn = gtk::MenuButton::builder()
+        .label("Debug")
+        .menu_model(&debug_menu)
+        .build();
     file_btn.set_menu_model(Some(&file_menu));
     let options_btn = gtk::MenuButton::builder().label("Options").build();
     let reset_history_btn = gtk::Button::with_label("Reset History");
@@ -355,6 +424,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         hardware_btn.upcast_ref(),
         icons_btn.upcast_ref(),
         edit_btn.upcast_ref(),
+        debug_btn.upcast_ref(),
         about_btn.upcast_ref(),
     ] {
         toolbar.append(w);
@@ -453,6 +523,8 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         hardware_btn: hardware_btn.clone(),
         icons_btn: icons_btn.clone(),
         file: file_actions,
+        debug: debug_actions,
+        window: window.downgrade(),
     });
 
     {
@@ -507,7 +579,12 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         let shared = shared.clone();
         end_btn.connect_clicked(move |_| {
             halt(&shared);
-            shared.0.borrow_mut().arena.finish();
+            {
+                let mut b = shared.0.borrow_mut();
+                b.arena.finish();
+                b.pause = None;
+            }
+            show_debugger(&shared);
             refresh(&shared);
         });
     }
@@ -566,6 +643,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         });
     }
     connect_file_actions(&shared, &window);
+    connect_debug_actions(&shared);
 
     let app_clone = app.clone();
     tutorial_btn.connect_clicked(move |_| {
@@ -699,6 +777,7 @@ fn play(shared: &Shared) {
             b.start();
         }
         b.playing = true;
+        b.pause = None;
         b.rate_count = 0;
         b.rate_since = Instant::now();
     }
@@ -725,14 +804,33 @@ fn play(shared: &Shared) {
                 _ => Duration::from_millis(12),
             };
             let mut n = 0;
+            let mut paused = None;
             loop {
-                b.arena.step();
-                n += 1;
-                if !b.arena.running || start.elapsed() >= budget {
-                    break;
+                match b.arena.advance() {
+                    Advance::Chronon => {
+                        n += 1;
+                        if !b.arena.running || start.elapsed() >= budget {
+                            break;
+                        }
+                    }
+                    Advance::Paused(p) => {
+                        paused = Some(p);
+                        break;
+                    }
                 }
             }
             b.count_chronons(n);
+            if let Some(p) = paused {
+                // Stopped for the debugger (perhaps started by a DEBUG
+                // instruction): hand over to it.
+                b.pause = Some(p);
+                b.playing = false;
+                b.timer = None;
+                drop(b);
+                show_debugger(&tick_shared);
+                refresh(&tick_shared);
+                return glib::ControlFlow::Break;
+            }
         }
         let ended = !battle.borrow().arena.running;
         if ended {
@@ -741,6 +839,7 @@ fn play(shared: &Shared) {
                 b.playing = false;
                 b.timer = None;
             }
+            show_debugger(&tick_shared);
             refresh(&tick_shared);
             return glib::ControlFlow::Break;
         }
@@ -786,6 +885,8 @@ fn refresh(shared: &Shared) {
     view.edit_btn.set_sensitive(selected);
     view.hardware_btn.set_sensitive(selected);
     view.icons_btn.set_sensitive(selected);
+    view.debug.robot.set_enabled(b.roster.selected.is_some());
+    view.debug.before_crash.set_enabled(idle && b.fought);
     let f = &view.file;
     f.new.set_enabled(room);
     f.load.set_enabled(room);
@@ -1204,4 +1305,247 @@ fn connect_file_actions(shared: &Shared, window: &gtk::ApplicationWindow) {
             );
         });
     }
+}
+
+/// Opens the debugger if a robot is being debugged, and shows its state.
+fn show_debugger(shared: &Shared) {
+    let (battle, view) = shared;
+    let Some(debugging) = battle.borrow().arena.debug else {
+        return;
+    };
+    if battle.borrow().debugger.is_none() {
+        let Some(window) = view.window.upgrade() else {
+            return;
+        };
+        let command_shared = shared.clone();
+        let d = DebuggerWindow::new(&window, move |c| debug_command(&command_shared, c));
+        battle.borrow_mut().debugger = Some(d);
+    }
+    let b = battle.borrow();
+    let (Some(d), Some(entry)) = (&b.debugger, b.roster.entries.get(debugging.robot)) else {
+        return;
+    };
+    d.show(&b.arena, debugging.robot, &entry.robot, b.pause, b.playing);
+    d.window.present();
+}
+
+/// Stops debugging: the debugger closes (if `close`) and the battle runs on
+/// if it was under way, as in VB.
+fn stop_debugging(shared: &Shared, close: bool) {
+    let running = {
+        let mut b = shared.0.borrow_mut();
+        b.arena.debug = None;
+        b.pause = None;
+        if let Some(d) = b.debugger.take()
+            && close
+        {
+            d.close_quietly();
+        }
+        b.arena.running
+    };
+    if running {
+        play(shared);
+    } else {
+        refresh(shared);
+    }
+}
+
+/// Carries out a debugger button.
+fn debug_command(shared: &Shared, command: debugger::Command) {
+    use debugger::Command;
+    match command {
+        Command::Step | Command::Chronon => {
+            halt(shared);
+            {
+                let mut b = shared.0.borrow_mut();
+                let Some(debugging) = b.arena.debug else {
+                    return;
+                };
+                if b.roster.entries.is_empty() {
+                    return;
+                }
+                if !b.arena.running {
+                    // A new battle, stopped from its start.
+                    b.start();
+                }
+                let chronon = b.arena.chronon;
+                let from_chronon = match command {
+                    // The robot's first instruction next chronon (the
+                    // coming one, between chronons).
+                    Command::Chronon if b.arena.mid_chronon() => chronon + 1,
+                    Command::Chronon => chronon,
+                    // Its next instruction.
+                    _ => chronon.min(debugging.from_chronon),
+                };
+                b.arena.debug = Some(Debugging {
+                    from_chronon,
+                    ..debugging
+                });
+                b.pause = None;
+                // Run to the next stop. A dead robot never stops the battle
+                // again, so give up after a chronon.
+                loop {
+                    match b.arena.advance() {
+                        Advance::Paused(p) => {
+                            b.pause = Some(p);
+                            break;
+                        }
+                        Advance::Chronon => {
+                            if !b.arena.running || !b.arena.robots[debugging.robot].alive {
+                                break;
+                            }
+                        }
+                    }
+                }
+                b.fought = true;
+            }
+            show_debugger(shared);
+            refresh(shared);
+        }
+        Command::Go => {
+            if let Some(d) = &mut shared.0.borrow_mut().arena.debug {
+                d.from_chronon = i32::MAX;
+            }
+            play(shared);
+            show_debugger(shared);
+        }
+        Command::Pause => {
+            let stop_now = {
+                let mut b = shared.0.borrow_mut();
+                let chronon = b.arena.chronon;
+                match &mut b.arena.debug {
+                    Some(d) => {
+                        d.from_chronon = chronon;
+                        let robot = d.robot;
+                        !b.arena.robots[robot].alive
+                    }
+                    None => true,
+                }
+            };
+            // A dead robot won't stop the battle: halt it here instead.
+            if stop_now {
+                halt(shared);
+            }
+            show_debugger(shared);
+        }
+        Command::Terminate => {
+            {
+                let mut b = shared.0.borrow_mut();
+                b.debug_instruction = false;
+                b.arena.debug_instruction = false;
+            }
+            shared.1.debug.deactivate.set_state(&true.to_variant());
+            stop_debugging(shared, true);
+        }
+        Command::Closed => stop_debugging(shared, false),
+    }
+}
+
+/// The Debug menu.
+fn connect_debug_actions(shared: &Shared) {
+    let actions = &shared.1.debug;
+    {
+        let shared = shared.clone();
+        actions.robot.connect_activate(move |_, _| {
+            // VB's Use Debugger: debug the selected robot, or stop if it is
+            // the one being debugged.
+            let (selected, current) = {
+                let b = shared.0.borrow();
+                (b.roster.selected, b.arena.debug.map(|d| d.robot))
+            };
+            let Some(robot) = selected else { return };
+            if current == Some(robot) {
+                stop_debugging(&shared, true);
+                return;
+            }
+            {
+                let mut b = shared.0.borrow_mut();
+                let from_chronon = if b.arena.running { b.arena.chronon } else { 0 };
+                b.arena.debug = Some(Debugging {
+                    robot,
+                    from_chronon,
+                });
+                // A different robot: show it afresh.
+                if let Some(d) = b.debugger.take() {
+                    d.close_quietly();
+                }
+            }
+            show_debugger(&shared);
+        });
+    }
+    {
+        let shared = shared.clone();
+        actions.deactivate.connect_activate(move |action, _| {
+            let deactivated = !action.state().and_then(|s| s.get::<bool>()).unwrap_or(true);
+            action.set_state(&deactivated.to_variant());
+            let mut b = shared.0.borrow_mut();
+            b.debug_instruction = !deactivated;
+            b.arena.debug_instruction = !deactivated;
+        });
+    }
+    {
+        let shared = shared.clone();
+        actions
+            .before_crash
+            .connect_activate(move |_, _| debug_before_crash(&shared));
+    }
+}
+
+/// Repeat and Debug Before Crash: runs the last battle again and starts the
+/// debugger at a chosen chronon. It suggests the chronon before the first
+/// crash (VB: a buggy robot's, then an overloaded one's, then five before
+/// a death).
+fn debug_before_crash(shared: &Shared) {
+    let Some(window) = shared.1.window.upgrade() else {
+        return;
+    };
+    let (chronon, robot, count) = {
+        let b = shared.0.borrow();
+        let robots = &b.arena.robots;
+        let find = |f: &dyn Fn(&crate::arena::engine::Death) -> bool, back: i32| {
+            robots.iter().enumerate().find_map(|(i, r)| {
+                r.death
+                    .as_ref()
+                    .filter(|d| f(d))
+                    .map(|d| ((d.chronon - back).max(0), i))
+            })
+        };
+        use crate::arena::engine::DeathCause;
+        let (chronon, robot) = find(&|d| matches!(d.cause, DeathCause::Buggy(_)), 1)
+            .or_else(|| find(&|d| matches!(d.cause, DeathCause::Overloaded), 1))
+            .or_else(|| find(&|d| matches!(d.cause, DeathCause::Dead), 5))
+            .unwrap_or((10, b.roster.selected.unwrap_or(0)));
+        (chronon, robot, robots.len())
+    };
+    let shared = shared.clone();
+    dialogs::numbers(
+        &window,
+        "Repeat and Debug Before Crash",
+        "Runs the last battle again and starts the debugger on a robot at a chronon.",
+        &[("Chronon:", chronon), ("Robot number:", robot as i32 + 1)],
+        move |v| {
+            if v[0] < 0 {
+                return Err("The chronon can't be negative".into());
+            }
+            if !(1..=count as i32).contains(&v[1]) {
+                return Err(format!("The robot number must be from 1 to {count}"));
+            }
+            Ok(())
+        },
+        move |v| {
+            halt(&shared);
+            {
+                let mut b = shared.0.borrow_mut();
+                b.arena.repeat();
+                b.arena.debug = Some(Debugging {
+                    robot: (v[1] - 1) as usize,
+                    from_chronon: v[0],
+                });
+                if let Some(d) = b.debugger.take() {
+                    d.close_quietly();
+                }
+            }
+            play(&shared);
+        },
+    );
 }

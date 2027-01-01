@@ -623,6 +623,15 @@ pub struct ChrononRun {
     pub charged: u32,
 }
 
+/// What `Vm::execute_next` ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Executed {
+    /// The instruction didn't count against the processor budget.
+    pub free: bool,
+    /// It was `SYNC`: the robot's turn is over.
+    pub synced: bool,
+}
+
 impl Instruction {
     /// Whether the instruction is free, i.e. does not use up one of the
     /// robot's instructions for the chronon. RoboWar 5 refunds the cycle
@@ -874,17 +883,27 @@ impl Vm {
         };
         self.begin_chronon(io);
         while run.charged < budget && self.can_run() {
-            let magic = self.fetch_execute(io);
+            let done = self.execute_next(io);
             run.executed += 1;
-            let free = Instruction::from_magic(magic).is_some_and(|i| i.is_free());
-            if !free {
+            if !done.free {
                 run.charged += 1;
             }
-            if self.synced {
+            if done.synced {
                 break;
             }
         }
         run
+    }
+
+    /// Runs the instruction at `ip`, as one step of `run_chronon` (which
+    /// the engine's debugger drives one instruction at a time). The caller
+    /// checks `can_run` first.
+    pub fn execute_next(&mut self, io: &mut dyn RobotIo) -> Executed {
+        let magic = self.fetch_execute(io);
+        Executed {
+            free: Instruction::from_magic(magic).is_some_and(|i| i.is_free()),
+            synced: self.synced,
+        }
     }
 
     // Stack helpers. Each checks for underflow/overflow first, so a failing

@@ -228,3 +228,120 @@ pub fn generator(
         first.grab_focus();
     }
 }
+
+/// Asks for whole numbers (VB asked with one `InputBox` after another).
+/// `check` says what's wrong with them, if anything; OK hands them to
+/// `on_ok`.
+pub fn numbers(
+    parent: &impl IsA<gtk::Window>,
+    title: &str,
+    message: &str,
+    fields: &[(&str, i32)],
+    check: impl Fn(&[i32]) -> Result<(), String> + 'static,
+    on_ok: impl Fn(Vec<i32>) + 'static,
+) {
+    use std::rc::Rc;
+
+    let dialog = gtk::Window::builder()
+        .title(title)
+        .transient_for(parent)
+        .modal(true)
+        .resizable(false)
+        .build();
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    for m in [8, 12] {
+        content.set_margin_top(m);
+        content.set_margin_bottom(m);
+    }
+    content.set_margin_start(12);
+    content.set_margin_end(12);
+    let label = gtk::Label::new(Some(message));
+    label.set_wrap(true);
+    label.set_max_width_chars(48);
+    label.set_halign(gtk::Align::Start);
+    content.append(&label);
+    let grid = gtk::Grid::builder()
+        .row_spacing(6)
+        .column_spacing(10)
+        .build();
+    let entries: Vec<gtk::Entry> = fields
+        .iter()
+        .enumerate()
+        .map(|(row, (label, initial))| {
+            let label = gtk::Label::new(Some(label));
+            label.set_halign(gtk::Align::Start);
+            let entry = gtk::Entry::builder()
+                .text(initial.to_string())
+                .activates_default(true)
+                .hexpand(true)
+                .input_purpose(gtk::InputPurpose::Number)
+                .build();
+            grid.attach(&label, 0, row as i32, 1, 1);
+            grid.attach(&entry, 1, row as i32, 1, 1);
+            entry
+        })
+        .collect();
+    content.append(&grid);
+    let error = gtk::Label::new(None);
+    error.set_halign(gtk::Align::Start);
+    error.add_css_class("error");
+    content.append(&error);
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    buttons.set_halign(gtk::Align::End);
+    let cancel = gtk::Button::with_label("Cancel");
+    let ok = gtk::Button::with_label("OK");
+    ok.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&ok);
+    content.append(&buttons);
+    dialog.set_child(Some(&content));
+    dialog.set_default_widget(Some(&ok));
+
+    let labels: Vec<String> = fields.iter().map(|(l, _)| l.to_string()).collect();
+    let values = {
+        let entries = entries.clone();
+        Rc::new(move || -> Result<Vec<i32>, String> {
+            let v = entries
+                .iter()
+                .zip(&labels)
+                .map(|(e, label)| {
+                    e.text().trim().parse::<i32>().map_err(|_| {
+                        format!("{} must be a whole number", label.trim_end_matches(':'))
+                    })
+                })
+                .collect::<Result<Vec<i32>, String>>()?;
+            check(&v)?;
+            Ok(v)
+        })
+    };
+    let update = {
+        let (values, error, ok) = (values.clone(), error.clone(), ok.clone());
+        Rc::new(move || {
+            let result = values();
+            error.set_text(result.as_ref().err().map_or("", String::as_str));
+            ok.set_sensitive(result.is_ok());
+        })
+    };
+    for entry in &entries {
+        let update = update.clone();
+        entry.connect_changed(move |_| update());
+    }
+    update();
+    {
+        let dialog = dialog.clone();
+        cancel.connect_clicked(move |_| dialog.close());
+    }
+    {
+        let dialog = dialog.clone();
+        ok.connect_clicked(move |_| {
+            if let Ok(v) = values() {
+                dialog.close();
+                on_ok(v);
+            }
+        });
+    }
+    dialog.present();
+    if let Some(first) = entries.first() {
+        first.grab_focus();
+    }
+}
