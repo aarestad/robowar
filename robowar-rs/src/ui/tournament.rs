@@ -1,183 +1,718 @@
-use std::cell::RefCell;
+//! The Tournament window (VB's `TournamentD`): the class and options, the
+//! robots, where the results go, and Run. The tournament itself runs in
+//! `crate::tournament`, a slice at a time, with a progress window.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
+use gtk::{gio, glib};
 use gtk4 as gtk;
 
-use crate::arena::robot::{Robot, load_sample_robots};
+use crate::arena::hardware::{self, Points};
+use crate::arena::robot::{Robot, is_robot_file, read_robot_file};
+use crate::tournament::{Class, Rules, Runner, Settings, Status};
+use crate::ui::dialogs;
+use crate::ui::tournament_results::create_tournament_results_window;
 
-#[derive(Clone)]
-pub struct TournamentState {
-    pub robots: Rc<RefCell<Vec<Robot>>>,
-    pub rounds: Rc<RefCell<i32>>,
-    pub allow_drones: Rc<RefCell<bool>>,
-    pub allow_nearest: Rc<RefCell<bool>>,
-    pub allow_move_and_shoot: Rc<RefCell<bool>>,
-    pub allow_negative_energy: Rc<RefCell<bool>>,
-    pub battle_speed: Rc<RefCell<i32>>,
-    pub print_log: Rc<RefCell<bool>>,
+/// Where results go unless the user picks another file (VB: the RoboWar
+/// folder's "Tournament Results.txt").
+pub fn default_results_path() -> PathBuf {
+    let dir = directories::UserDirs::new()
+        .and_then(|d| d.document_dir().map(Path::to_path_buf))
+        .or_else(|| directories::UserDirs::new().map(|d| d.home_dir().to_path_buf()))
+        .unwrap_or_default();
+    dir.join("Tournament Results.txt")
 }
 
-impl TournamentState {
-    pub fn new() -> Self {
-        Self {
-            robots: Rc::new(RefCell::new(Vec::new())),
-            rounds: Rc::new(RefCell::new(10)),
-            allow_drones: Rc::new(RefCell::new(true)),
-            allow_nearest: Rc::new(RefCell::new(true)),
-            allow_move_and_shoot: Rc::new(RefCell::new(true)),
-            allow_negative_energy: Rc::new(RefCell::new(false)),
-            battle_speed: Rc::new(RefCell::new(50)),
-            print_log: Rc::new(RefCell::new(false)),
+/// A robot entered in the tournament.
+struct Entry {
+    robot: Robot,
+    path: PathBuf,
+}
+
+struct Window {
+    window: gtk::Window,
+    entries: RefCell<Vec<Entry>>,
+    list: gtk::ListBox,
+    count: gtk::Label,
+    classes: Vec<(Class, gtk::CheckButton)>,
+    limit: gtk::SpinButton,
+    no_limit: gtk::CheckButton,
+    drones: gtk::CheckButton,
+    lasers: gtk::CheckButton,
+    move_and_shoot: gtk::CheckButton,
+    low_energy: gtk::CheckButton,
+    mac_scoring: gtk::CheckButton,
+    circle: gtk::CheckButton,
+    duels: gtk::SpinButton,
+    groups: gtk::SpinButton,
+    results_path: RefCell<PathBuf>,
+    results_label: gtk::Label,
+    ask_overwrite: gtk::CheckButton,
+    run: gtk::Button,
+    /// Set while the window itself changes the options, so a class's
+    /// preset doesn't flip the class to Custom.
+    presetting: Cell<bool>,
+    /// The robot samples folder, for Add Samples.
+    samples_dir: PathBuf,
+    on_ask_overwrite: Box<dyn Fn(bool)>,
+}
+
+impl Window {
+    fn rules(&self) -> Rules {
+        Rules {
+            hardware_limit: (!self.no_limit.is_active()).then(|| self.limit.value() as u32),
+            drones: self.drones.is_active(),
+            lasers: self.lasers.is_active(),
         }
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            duels: self.duels.value() as u32,
+            groups: self.groups.value() as u32,
+            winners_circle: self.circle.is_active(),
+            move_and_shoot: self.move_and_shoot.is_active(),
+            allow_low_energy: self.low_energy.is_active(),
+            mac_scoring: self.mac_scoring.is_active(),
+        }
+    }
+
+    /// Shows `rules` in the options (after a fix chosen when adding).
+    fn set_rules(&self, rules: Rules) {
+        if let Some(limit) = rules.hardware_limit {
+            self.limit.set_value(f64::from(limit));
+        }
+        self.no_limit.set_active(rules.hardware_limit.is_none());
+        self.drones.set_active(rules.drones);
+        self.lasers.set_active(rules.lasers);
+    }
+
+    /// Picking a class sets its hardware limit (and the Winners' Circle).
+    fn choose_class(&self, class: Class) {
+        let Some((limit, circle)) = class.preset() else {
+            return;
+        };
+        self.presetting.set(true);
+        match limit {
+            Some(l) => {
+                self.limit.set_value(f64::from(l));
+                self.no_limit.set_active(false);
+            }
+            None => self.no_limit.set_active(true),
+        }
+        if circle {
+            self.circle.set_active(true);
+        }
+        self.presetting.set(false);
+        self.limit.set_sensitive(!self.no_limit.is_active());
+    }
+
+    /// Any option changed by hand makes the class Custom, as in VB.
+    fn option_changed(&self) {
+        self.limit.set_sensitive(!self.no_limit.is_active());
+        if self.presetting.get() {
+            return;
+        }
+        if let Some((_, custom)) = self.classes.iter().find(|(c, _)| *c == Class::Custom) {
+            custom.set_active(true);
+        }
+    }
+
+    fn refresh_list(&self) {
+        while let Some(row) = self.list.first_child() {
+            self.list.remove(&row);
+        }
+        for e in self.entries.borrow().iter() {
+            let points = hardware::points(&e.robot.hardware);
+            let class = points.class().map_or("?", |c| c.label());
+            let label = gtk::Label::new(Some(&format!(
+                "{}    {} points, {class}",
+                e.robot.name,
+                match points {
+                    Points::Total(n) => n.to_string(),
+                    other => other.to_string(),
+                }
+            )));
+            label.set_halign(gtk::Align::Start);
+            label.set_tooltip_text(e.path.to_str());
+            label.set_margin_start(6);
+            label.set_margin_end(6);
+            self.list.append(&label);
+        }
+        let n = self.entries.borrow().len();
+        self.count.set_text(&format!(
+            "{n} robot{} entered",
+            if n == 1 { "" } else { "s" }
+        ));
+        self.run.set_sensitive(n >= 2);
+    }
+
+    /// Adds robots one by one, asking about each that breaks the rules.
+    fn add_paths(self: &Rc<Self>, mut paths: VecDeque<PathBuf>) {
+        let Some(path) = paths.pop_front() else {
+            self.refresh_list();
+            return;
+        };
+        let robot = match read_robot_file(&path) {
+            Ok(robot) => robot,
+            Err(e) => {
+                let me = self.clone();
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                dialogs::show_message(
+                    &self.window,
+                    &format!(
+                        "{} seems to be broken, and cannot be loaded.",
+                        name.as_deref().unwrap_or("The robot")
+                    ),
+                    &e.to_string(),
+                );
+                glib::idle_add_local_once(move || me.add_paths(paths));
+                return;
+            }
+        };
+        let rules = self.rules();
+        let Some(breach) = rules.check(&robot) else {
+            self.entries.borrow_mut().push(Entry { robot, path });
+            self.add_paths(paths);
+            return;
+        };
+        let (fixed, fix_label) = rules.fix(breach);
+        let dialog = gtk::AlertDialog::builder()
+            .message(format!(
+                "The robot {} doesn't follow the chosen set of rules.",
+                robot.name
+            ))
+            .detail(format!(
+                "{}\nDo you want to allow it to compete in the tournament anyway?",
+                breach.message()
+            ))
+            .buttons(["Don't Add", "Add Anyway", fix_label])
+            .cancel_button(0)
+            .default_button(1)
+            .modal(true)
+            .build();
+        let me = self.clone();
+        dialog.choose(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |answer| {
+                match answer {
+                    Ok(1) => me.entries.borrow_mut().push(Entry { robot, path }),
+                    Ok(2) => {
+                        // Change the rules, then check this robot again.
+                        me.set_rules(fixed);
+                        paths.push_front(path);
+                    }
+                    _ => {}
+                }
+                me.add_paths(paths);
+            },
+        );
+    }
+
+    fn add_robots(self: &Rc<Self>) {
+        let dialog = robot_dialog("Add Robots");
+        let me = self.clone();
+        dialog.open_multiple(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |result| {
+                let Ok(files) = result else { return };
+                let paths: VecDeque<PathBuf> = (0..files.n_items())
+                    .filter_map(|i| files.item(i)?.downcast::<gio::File>().ok()?.path())
+                    .collect();
+                me.add_paths(paths);
+            },
+        );
+    }
+
+    /// Adds every robot in a folder (VB's Add Directory).
+    fn add_folder_robots(self: &Rc<Self>, dir: &Path) {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| is_robot_file(p))
+            .collect();
+        paths.sort();
+        if paths.is_empty() {
+            dialogs::show_message(&self.window, "No robots there", &dir.display().to_string());
+        }
+        self.add_paths(paths.into());
+    }
+
+    fn add_folder(self: &Rc<Self>) {
+        let dialog = gtk::FileDialog::builder()
+            .title("Add Folder")
+            .modal(true)
+            .build();
+        let me = self.clone();
+        dialog.select_folder(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let Some(dir) = result.ok().and_then(|f| f.path()) {
+                    me.add_folder_robots(&dir);
+                }
+            },
+        );
+    }
+
+    fn remove_selected(&self) {
+        let Some(row) = self.list.selected_row() else {
+            return;
+        };
+        let i = row.index() as usize;
+        if i < self.entries.borrow().len() {
+            self.entries.borrow_mut().remove(i);
+        }
+        self.refresh_list();
+        let n = self.entries.borrow().len();
+        if n > 0 {
+            self.list
+                .select_row(self.list.row_at_index(i.min(n - 1) as i32).as_ref());
+        }
+    }
+
+    fn change_results_path(self: &Rc<Self>) {
+        let current = self.results_path.borrow().clone();
+        let dialog = gtk::FileDialog::builder()
+            .title("Save Tournament Results")
+            .modal(true)
+            .initial_name(
+                current
+                    .file_name()
+                    .map_or("Tournament Results.txt".into(), |n| {
+                        n.to_string_lossy().into_owned()
+                    }),
+            )
+            .build();
+        if let Some(dir) = current.parent() {
+            dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
+        }
+        let me = self.clone();
+        dialog.save(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let Some(path) = result.ok().and_then(|f| f.path()) {
+                    me.results_label.set_text(&path.display().to_string());
+                    *me.results_path.borrow_mut() = path;
+                }
+            },
+        );
+    }
+
+    /// Run!: VB's checks, then the tournament.
+    fn run(self: &Rc<Self>) {
+        let n = self.entries.borrow().len();
+        let settings = self.settings();
+        if let Err(message) = settings.check(n) {
+            dialogs::show_message(&self.window, "Can't run the tournament", message);
+            return;
+        }
+        if settings.winners_circle && !Settings::circle_possible(n) {
+            let me = self.clone();
+            dialogs::confirm(
+                &self.window,
+                "Can't run with a Winners' Circle",
+                "You must have at least 7 robots to run a tournament with a Winners' Circle. \
+                 Do you want to run without the Winners' Circle?",
+                "Run Without",
+                move || {
+                    me.circle.set_active(false);
+                    me.run_checked_file();
+                },
+            );
+            return;
+        }
+        self.run_checked_file();
+    }
+
+    fn run_checked_file(self: &Rc<Self>) {
+        let path = self.results_path.borrow().clone();
+        if path.exists() && self.ask_overwrite.is_active() {
+            let me = self.clone();
+            dialogs::confirm(
+                &self.window,
+                "Save Tournament Results",
+                &format!(
+                    "A file with the name {} already exists. Do you want to replace it?",
+                    path.display()
+                ),
+                "Replace",
+                move || me.start(),
+            );
+            return;
+        }
+        self.start();
+    }
+
+    fn start(self: &Rc<Self>) {
+        let robots: Vec<Robot> = self
+            .entries
+            .borrow()
+            .iter()
+            .map(|e| e.robot.clone())
+            .collect();
+        let seed = glib::random_int();
+        let runner = Runner::new(robots, self.settings(), seed);
+        run_with_progress(&self.window, runner, self.results_path.borrow().clone());
     }
 }
 
-pub fn create_tournament_window(app: &gtk::Application) -> gtk::Window {
-    let state = TournamentState::new();
+fn robot_dialog(title: &str) -> gtk::FileDialog {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("RoboWar robots"));
+    filter.add_suffix("rwr");
+    filter.add_suffix("RWR");
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+    gtk::FileDialog::builder()
+        .title(title)
+        .modal(true)
+        .filters(&filters)
+        .default_filter(&filter)
+        .build()
+}
 
-    let window = gtk::Window::new();
-    window.set_title(Some("Tournament"));
-    window.set_default_size(700, 550);
-
+/// Runs the tournament, showing which battle it is on, with a Stop button;
+/// at the end it saves the results to `results_path` and shows them.
+pub fn run_with_progress(parent: &gtk::Window, runner: Runner, results_path: PathBuf) {
+    let window = gtk::Window::builder()
+        .title("Tournament")
+        .transient_for(parent)
+        .modal(true)
+        .resizable(false)
+        .deletable(false)
+        .build();
     let main_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    main_box.set_margin_start(20);
-    main_box.set_margin_end(20);
-    main_box.set_margin_top(20);
-    main_box.set_margin_bottom(20);
-
-    let title = gtk::Label::new(Some("<span size='large' weight='bold'>Tournament</span>"));
-    title.set_use_markup(true);
-    main_box.append(&title);
-
-    let robots_frame = gtk::Frame::new(Some("Select Robots"));
-    let robots_box = gtk::Box::new(gtk::Orientation::Vertical, 5);
-    robots_box.set_margin_start(10);
-    robots_box.set_margin_end(10);
-    robots_box.set_margin_top(10);
-    robots_box.set_margin_bottom(10);
-
-    let robots_list = gtk::ListBox::new();
-    robots_list.set_hexpand(true);
-    robots_list.set_vexpand(true);
-
-    let robots_scroll = gtk::ScrolledWindow::new();
-    robots_scroll.set_child(Some(&robots_list));
-    robots_scroll.set_height_request(150);
-    robots_box.append(&robots_scroll);
-
-    let load_robots_btn = gtk::Button::with_label("Load Robots from Directory");
-    robots_box.append(&load_robots_btn);
-    robots_frame.set_child(Some(&robots_box));
-    main_box.append(&robots_frame);
-
-    let options_frame = gtk::Frame::new(Some("Tournament Options"));
-    let options_grid = gtk::Grid::new();
-    options_grid.set_row_spacing(8);
-    options_grid.set_column_spacing(8);
-    options_grid.set_margin_start(10);
-    options_grid.set_margin_end(10);
-    options_grid.set_margin_top(10);
-    options_grid.set_margin_bottom(10);
-
-    let rounds_label = gtk::Label::new(Some("Rounds:"));
-    options_grid.attach(&rounds_label, 0, 0, 1, 1);
-    let rounds_spin = gtk::SpinButton::with_range(1.0, 100.0, 1.0);
-    rounds_spin.set_value(10.0);
-    options_grid.attach(&rounds_spin, 1, 0, 1, 1);
-
-    let speed_label = gtk::Label::new(Some("Battle Speed:"));
-    options_grid.attach(&speed_label, 0, 1, 1, 1);
-    let speed_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
-    speed_scale.set_value(50.0);
-    options_grid.attach(&speed_scale, 1, 1, 2, 1);
-
-    let allow_drones = gtk::CheckButton::with_label("Allow Drones");
-    allow_drones.set_active(true);
-    options_grid.attach(&allow_drones, 0, 2, 3, 1);
-
-    let allow_nearest = gtk::CheckButton::with_label("Allow Nearest");
-    allow_nearest.set_active(true);
-    options_grid.attach(&allow_nearest, 0, 3, 3, 1);
-
-    let allow_move_shoot = gtk::CheckButton::with_label("Allow Move and Shoot");
-    allow_move_shoot.set_active(true);
-    options_grid.attach(&allow_move_shoot, 0, 4, 3, 1);
-
-    let allow_neg_energy = gtk::CheckButton::with_label("Allow -200 > Energy");
-    options_grid.attach(&allow_neg_energy, 0, 5, 3, 1);
-
-    let print_log = gtk::CheckButton::with_label("Print Log (slows down!)");
-    options_grid.attach(&print_log, 0, 6, 3, 1);
-
-    options_frame.set_child(Some(&options_grid));
-    main_box.append(&options_frame);
-
-    let status_label = gtk::Label::new(Some("Ready to start tournament"));
-    main_box.append(&status_label);
-
-    let button_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    button_box.set_halign(gtk::Align::Center);
-
-    let start_btn = gtk::Button::with_label("Start Tournament");
-    let stop_btn = gtk::Button::with_label("Stop");
-    let close_btn = gtk::Button::with_label("Close");
-
-    button_box.append(&start_btn);
-    button_box.append(&stop_btn);
-    button_box.append(&close_btn);
-    main_box.append(&button_box);
-
+    for m in [14, 18] {
+        main_box.set_margin_top(m);
+        main_box.set_margin_bottom(m);
+    }
+    main_box.set_margin_start(18);
+    main_box.set_margin_end(18);
+    let caption = gtk::Label::new(Some("Starting the tournament…"));
+    caption.set_halign(gtk::Align::Start);
+    caption.set_width_chars(56);
+    caption.set_xalign(0.0);
+    main_box.append(&caption);
+    let bar = gtk::ProgressBar::new();
+    bar.set_show_text(true);
+    main_box.append(&bar);
+    let elapsed = gtk::Label::new(None);
+    elapsed.set_halign(gtk::Align::Start);
+    elapsed.add_css_class("dim-label");
+    main_box.append(&elapsed);
+    let stop = gtk::Button::with_label("Stop Tournament");
+    stop.set_halign(gtk::Align::End);
+    stop.add_css_class("destructive-action");
+    main_box.append(&stop);
     window.set_child(Some(&main_box));
+    window.present();
 
-    let status_label_clone = status_label.clone();
-    let robots_list_clone = robots_list.clone();
-    let state_clone = state.clone();
-    load_robots_btn.connect_clicked(move |_| {
-        let resources_path = {
-            let mut path = std::env::current_exe().unwrap_or_default();
-            path.pop();
-            path.join("resources")
-        };
-        let robots_path = resources_path.join("robots");
-        let robots = load_sample_robots(&robots_path);
-
-        let mut state_robots = state_clone.robots.borrow_mut();
-        state_robots.clear();
-
-        for robot in &robots {
-            let row = gtk::ListBoxRow::new();
-            let label = gtk::Label::new(Some(&robot.name));
-            row.set_child(Some(&label));
-            robots_list_clone.append(&row);
-            state_robots.push(robot.clone());
+    let names: Vec<String> = runner.robots().iter().map(|r| r.name.clone()).collect();
+    let runner = Rc::new(RefCell::new(runner));
+    let stopped = Rc::new(Cell::new(false));
+    let started = Instant::now();
+    {
+        let (window, stopped) = (window.clone(), stopped.clone());
+        stop.connect_clicked(move |_| {
+            let (window, stopped) = (window.clone(), stopped.clone());
+            dialogs::confirm(
+                &window.clone(),
+                "Stop the Tournament",
+                "Are you sure?",
+                "Stop",
+                move || {
+                    stopped.set(true);
+                    window.close();
+                },
+            );
+        });
+    }
+    let parent = parent.clone();
+    glib::timeout_add_local(Duration::from_millis(1), move || {
+        if stopped.get() {
+            return glib::ControlFlow::Break;
         }
-
-        status_label_clone.set_text(&format!("Loaded {} robots", robots.len()));
-    });
-
-    let status_label2 = status_label.clone();
-    let state_clone2 = state.clone();
-    start_btn.connect_clicked(move |_| {
-        let robots = state_clone2.robots.borrow();
-        let rounds = rounds_spin.value() as i32;
-
-        if robots.len() < 2 {
-            status_label2.set_text("Need at least 2 robots to start tournament");
-            return;
+        // Keep the window responsive: fight for a frame's worth of time.
+        let status = runner.borrow_mut().work(Duration::from_millis(30));
+        match status {
+            Status::Running {
+                label,
+                battles_done,
+                total,
+            } => {
+                caption.set_text(&label);
+                let fraction = if total == 0 {
+                    0.0
+                } else {
+                    battles_done as f64 / total as f64
+                };
+                bar.set_fraction(fraction.min(1.0));
+                bar.set_text(Some(&format!("Battle {battles_done} of {total}")));
+                elapsed.set_text(&format!(
+                    "Running for {}",
+                    format_duration(started.elapsed())
+                ));
+                glib::ControlFlow::Continue
+            }
+            Status::Done(results) => {
+                window.close();
+                let minutes = started.elapsed().as_secs_f64() / 60.0;
+                let completed = glib::DateTime::now_local()
+                    .and_then(|t| t.format("%x, %X"))
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let text = results.file_text(&names, &completed, minutes);
+                let saved = std::fs::write(&results_path, &text)
+                    .map(|_| results_path.clone())
+                    .map_err(|e| format!("Could not save {}: {e}", results_path.display()));
+                create_tournament_results_window(&parent, &results, &names, &text, saved).present();
+                glib::ControlFlow::Break
+            }
         }
-
-        status_label2.set_text(&format!(
-            "Starting tournament with {} robots for {} rounds...",
-            robots.len(),
-            rounds
-        ));
     });
+}
 
-    let window_clone = window.clone();
-    close_btn.connect_clicked(move |_| {
-        window_clone.close();
+fn format_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s} s")
+    } else {
+        format!("{} min {} s", s / 60, s % 60)
+    }
+}
+
+/// Opens the Tournament window. `samples_dir` holds the bundled robots;
+/// results go to `results_path` unless changed; `ask_overwrite` is the
+/// saved "Ask before overwriting" choice, and `on_ask_overwrite` saves a
+/// new one.
+pub fn create_tournament_window(
+    parent: &impl IsA<gtk::Window>,
+    samples_dir: PathBuf,
+    results_path: PathBuf,
+    ask_overwrite: bool,
+    on_ask_overwrite: impl Fn(bool) + 'static,
+) -> gtk::Window {
+    let window = gtk::Window::builder()
+        .title("Tournament")
+        .transient_for(parent)
+        .default_width(820)
+        .default_height(560)
+        .build();
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    for m in [14, 18] {
+        root.set_margin_top(m);
+        root.set_margin_bottom(m);
+    }
+    root.set_margin_start(18);
+    root.set_margin_end(18);
+    let columns = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+    columns.set_vexpand(true);
+    root.append(&columns);
+
+    // ---- Left: type and options ----
+    let left = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let heading = |text: &str| {
+        let l = gtk::Label::new(None);
+        l.set_markup(&format!("<b>{text}</b>"));
+        l.set_halign(gtk::Align::Start);
+        l
+    };
+    left.append(&heading("Type"));
+    let mut group: Option<gtk::CheckButton> = None;
+    let classes: Vec<(Class, gtk::CheckButton)> = Class::ALL
+        .iter()
+        .map(|&class| {
+            let b = gtk::CheckButton::with_label(class.label());
+            if let Some(g) = &group {
+                b.set_group(Some(g));
+            } else {
+                group = Some(b.clone());
+            }
+            b.set_active(class == Class::Mortal);
+            left.append(&b);
+            (class, b)
+        })
+        .collect();
+    let options_heading = heading("Custom Options");
+    options_heading.set_margin_top(8);
+    left.append(&options_heading);
+    let limit_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    limit_row.append(&gtk::Label::new(Some("Allowed Hardware Points")));
+    let limit = gtk::SpinButton::with_range(0.0, 99.0, 1.0);
+    limit.set_value(9.0);
+    limit_row.append(&limit);
+    left.append(&limit_row);
+    let check = |label: &str, on: bool| {
+        let b = gtk::CheckButton::with_label(label);
+        b.set_active(on);
+        left.append(&b);
+        b
+    };
+    let no_limit = check("No Hardware Points Limit", false);
+    let drones = check("Allow Drones", false);
+    let lasers = check("Allow Lasers", true);
+    let move_and_shoot = check("Allow Move and Shoot", false);
+    let low_energy = check("Allow -200 > Energy", false);
+    let mac_scoring = check("Mac Scoring (4.5.2)", false);
+    let circle = check("Winners' Circle", true);
+    let rounds = gtk::Grid::builder()
+        .row_spacing(6)
+        .column_spacing(8)
+        .margin_top(8)
+        .build();
+    let spin_row = |row: i32, label: &str, value: f64| {
+        let l = gtk::Label::new(Some(label));
+        l.set_halign(gtk::Align::Start);
+        let spin = gtk::SpinButton::with_range(0.0, 1000.0, 1.0);
+        spin.set_value(value);
+        rounds.attach(&l, 0, row, 1, 1);
+        rounds.attach(&spin, 1, row, 1, 1);
+        rounds.attach(&gtk::Label::new(Some("times")), 2, row, 1, 1);
+        spin
+    };
+    let duels = spin_row(0, "Duels - each robot meets each other", 10.0);
+    let groups = spin_row(1, "Group Rounds - each robot fights in groups", 6.0);
+    left.append(&rounds);
+    columns.append(&left);
+
+    // ---- Right: robots ----
+    let right = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    right.set_hexpand(true);
+    right.append(&heading("Choose Robots"));
+    let list = gtk::ListBox::new();
+    list.set_selection_mode(gtk::SelectionMode::Single);
+    let scroller = gtk::ScrolledWindow::builder()
+        .child(&list)
+        .vexpand(true)
+        .min_content_height(240)
+        .build();
+    scroller.add_css_class("frame");
+    right.append(&scroller);
+    let count = gtk::Label::new(None);
+    count.set_halign(gtk::Align::Start);
+    count.add_css_class("dim-label");
+    right.append(&count);
+    let robot_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let add = gtk::Button::with_label("Add Robots…");
+    let add_dir = gtk::Button::with_label("Add Folder…");
+    let add_samples = gtk::Button::with_label("Add Samples");
+    let remove = gtk::Button::with_label("Remove");
+    let remove_all = gtk::Button::with_label("Remove All");
+    for b in [&add, &add_dir, &add_samples, &remove, &remove_all] {
+        robot_buttons.append(b);
+    }
+    right.append(&robot_buttons);
+    columns.append(&right);
+
+    // ---- Bottom: results file and Run ----
+    let file_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    file_row.append(&gtk::Label::new(Some("Results will be saved in")));
+    let path = results_path;
+    let results_label = gtk::Label::new(Some(&path.display().to_string()));
+    results_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    results_label.set_hexpand(true);
+    results_label.set_xalign(0.0);
+    file_row.append(&results_label);
+    let change = gtk::Button::with_label("Change…");
+    file_row.append(&change);
+    root.append(&file_row);
+    let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let ask = gtk::CheckButton::with_label("Ask before overwriting results file");
+    ask.set_active(ask_overwrite);
+    ask.set_hexpand(true);
+    bottom.append(&ask);
+    let close = gtk::Button::with_label("Close");
+    let run = gtk::Button::with_label("Run!");
+    run.add_css_class("suggested-action");
+    bottom.append(&close);
+    bottom.append(&run);
+    root.append(&bottom);
+    window.set_child(Some(&root));
+
+    let w = Rc::new(Window {
+        window: window.clone(),
+        entries: RefCell::new(Vec::new()),
+        list,
+        count,
+        classes,
+        limit,
+        no_limit,
+        drones,
+        lasers,
+        move_and_shoot,
+        low_energy,
+        mac_scoring,
+        circle,
+        duels,
+        groups,
+        results_path: RefCell::new(path),
+        results_label,
+        ask_overwrite: ask.clone(),
+        run: run.clone(),
+        presetting: Cell::new(false),
+        samples_dir,
+        on_ask_overwrite: Box::new(on_ask_overwrite),
     });
+    w.refresh_list();
 
+    for (class, button) in &w.classes {
+        let (me, class) = (w.clone(), *class);
+        button.connect_toggled(move |b| {
+            if b.is_active() {
+                me.choose_class(class);
+            }
+        });
+    }
+    for b in [
+        &w.no_limit,
+        &w.drones,
+        &w.lasers,
+        &w.move_and_shoot,
+        &w.low_energy,
+        &w.mac_scoring,
+    ] {
+        let me = w.clone();
+        b.connect_toggled(move |_| me.option_changed());
+    }
+    {
+        let me = w.clone();
+        w.limit.connect_value_changed(move |_| me.option_changed());
+    }
+    let on = |button: &gtk::Button, f: fn(&Rc<Window>)| {
+        let me = w.clone();
+        button.connect_clicked(move |_| f(&me));
+    };
+    on(&add, Window::add_robots);
+    on(&add_dir, Window::add_folder);
+    on(&add_samples, |me| {
+        let dir = me.samples_dir.clone();
+        me.add_folder_robots(&dir);
+    });
+    on(&remove, |me| me.remove_selected());
+    on(&remove_all, |me| {
+        me.entries.borrow_mut().clear();
+        me.refresh_list();
+    });
+    on(&change, Window::change_results_path);
+    on(&run, Window::run);
+    {
+        let window = window.clone();
+        close.connect_clicked(move |_| window.close());
+    }
+    {
+        let me = w.clone();
+        ask.connect_toggled(move |b| (me.on_ask_overwrite)(b.is_active()));
+    }
     window
 }

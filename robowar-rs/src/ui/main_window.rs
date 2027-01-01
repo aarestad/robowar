@@ -25,6 +25,7 @@ use crate::ui::history_window::create_history_window;
 use crate::ui::icon_factory::create_icon_factory;
 use crate::ui::recording_studio::create_recording_studio;
 use crate::ui::stations::{self, Station, Switch};
+use crate::ui::tournament::create_tournament_window;
 use crate::ui::tutorial::create_tutorial_window;
 
 const ARENA_DRAW_SIZE: i32 = 450;
@@ -451,6 +452,8 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         .build();
     file_btn.set_menu_model(Some(&file_menu));
     let options_btn = gtk::MenuButton::builder().label("Options").build();
+    let tournament_btn = gtk::Button::with_label("Tournament");
+    tournament_btn.set_tooltip_text(Some("Run a tournament between robot files"));
     let history_btn = gtk::Button::with_label("History");
     history_btn.set_tooltip_text(Some("Show History: kills and survival points so far"));
     let reset_history_btn = gtk::Button::with_label("Reset History");
@@ -469,6 +472,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         repeat_check.upcast_ref(),
         speed_drop.upcast_ref(),
         options_btn.upcast_ref(),
+        tournament_btn.upcast_ref(),
         history_btn.upcast_ref(),
         reset_history_btn.upcast_ref(),
         tutorial_btn.upcast_ref(),
@@ -687,6 +691,29 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
             let prefs = b.prefs.clone();
             b.arena.apply_preferences(&prefs);
             b.save_preferences();
+        });
+    }
+    {
+        let shared = shared.clone();
+        let window = window.downgrade();
+        tournament_btn.connect_clicked(move |_| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let ask = shared.0.borrow().prefs.tournament_value != 0;
+            let prefs_shared = shared.clone();
+            create_tournament_window(
+                &window,
+                get_resources_path().join("robots"),
+                crate::ui::tournament::default_results_path(),
+                ask,
+                move |on| {
+                    let mut b = prefs_shared.0.borrow_mut();
+                    b.prefs.tournament_value = i32::from(on);
+                    b.save_preferences();
+                },
+            )
+            .present();
         });
     }
     {

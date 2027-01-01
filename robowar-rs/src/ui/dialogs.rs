@@ -73,6 +73,33 @@ pub fn show_message(parent: &impl IsA<gtk::Window>, message: &str, detail: &str)
         .show(Some(parent));
 }
 
+/// Asks a yes/no question; `on_yes` runs if the user picks `yes`.
+pub fn confirm(
+    parent: &impl IsA<gtk::Window>,
+    message: &str,
+    detail: &str,
+    yes: &str,
+    on_yes: impl FnOnce() + 'static,
+) {
+    let dialog = gtk::AlertDialog::builder()
+        .message(message)
+        .detail(detail)
+        .buttons(["Cancel", yes])
+        .cancel_button(0)
+        .default_button(0)
+        .modal(true)
+        .build();
+    dialog.choose(
+        Some(parent),
+        None::<&gtk::gio::Cancellable>,
+        move |answer| {
+            if answer == Ok(1) {
+                on_yes();
+            }
+        },
+    );
+}
+
 /// Asks for whole numbers and shows the code they make as they are typed
 /// (VB asked with one `InputBox` after another, then showed the result in
 /// an "Is this ok?" box). `generate` turns the numbers into code or an

@@ -197,17 +197,19 @@ way and checks they end exactly as if run straight through.
 - [x] Deactivate the "DEBUG" instruction toggle (Debug menu; on by default, not saved): when off, a `DEBUG` instruction outside tournaments starts the debugger on that robot
 - [x] Pause inside the debugged robot's own turn, as VB does (it keeps its place in the 1..N / N..1 order)
 - [x] Repeat and Debug Before Crash (⌘⇧B: replay to chronon N, suggesting the one before the first crash)
-- [ ] Tournaments should ignore `DEBUG` (needs P7's tournament runner)
+- [x] Tournaments ignore `DEBUG`
 
 ## P7: History, tournaments, testing (§4 History, §9)
 
 - [x] History registers 1–11 updated at the end of each battle; 31–50 persist; scores and history reset when the roster changes (VB: loading a robot), kept when a station only edits a robot
 - [x] History window (`ui/history_window.rs`): battles fought, chronons in the last and all battles, and each robot's icon, kills, survival points, totals and total score, as in VB
-- [ ] Tournament runner: duels and group rounds, N times each; classes (Mortal, Titan, Little League, Team, Australian Rules, Custom, Winners' Circle); hardware point limit; Allow Drones/Lasers/Nearest/Move and Shoot/−200 Energy; results file; optional log
+- [x] Tournament runner (`tournament.rs`, `ui/tournament.rs`; Tournament button): duels and group rounds of six, N times each, then the Winners' Circle for the top six of 7 or more; VB's score scaling and ranking; classes Mortal, Titan, Little League, Australian Rules and Custom; hardware point limit, Allow Drones/Lasers/Move and Shoot/−200 Energy, Mac scoring; rule checks with VB's allow-anyway question and fixes; Add Robots/Folder/Samples; results file (ask before overwriting, saved); progress window with Stop. Allow Nearest is left out: VB's did nothing
+- [ ] Tournament log (VB's Print Log; hidden in VB 5)
 - [ ] Team tournaments
 - [ ] Test Robot harness (one robot against chosen opponents; duels and group rounds; results file)
-- [ ] Tournament Results window with real data and Save to File
-- [ ] Wire the Tournament, Test and Results windows into the main window
+- [x] Tournament Results window with real data and Save As
+- [x] Tournament and Results windows in the main window
+- [ ] Test Robot window in the main window
 
 ## P8: Other
 
