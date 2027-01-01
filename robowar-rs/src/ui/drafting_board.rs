@@ -949,7 +949,7 @@ fn edit_actions(board: &Rc<Board>) -> Menus {
             &sections[2],
             "find-instruction",
             "Find Instruction…",
-            Some("<Primary>h"),
+            Some("<Primary><Shift>h"),
             Box::new(move || board.find_instruction()),
         );
     }

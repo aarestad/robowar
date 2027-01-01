@@ -149,7 +149,7 @@ pub const SNIPPETS: [(&str, &str, &str, &str); 4] = [
     (
         "doppler-stunners",
         "Doppler for Stunners",
-        "<Primary>s",
+        "<Primary><Shift>s",
         "doppler 3 * aim + aim' store",
     ),
     (
