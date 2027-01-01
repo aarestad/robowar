@@ -136,7 +136,7 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 - [x] Team assignment (None/1/2/3), locked during a battle
 - [x] Repeat Battle (same seed and placement)
 - [x] Reset History
-- [ ] Show History (P7's History window)
+- [x] Show History (History button, Cmd/Ctrl+Shift+H; VB's ^H)
 - [x] Sound on/off (Options ▸ Sounds, saved). Auto No Sound needs nothing: VB had it commented out, and the fast speeds are always silent
 - [x] Preference toggles: 1500-chronon limit, Disallow Move and Shoot, Allow < −200 Energy, Mac scoring; saved to the user config folder through `config::save_preferences`
 - [ ] Drag robots while debugging
@@ -201,8 +201,8 @@ way and checks they end exactly as if run straight through.
 
 ## P7: History, tournaments, testing (§4 History, §9)
 
-- [ ] History registers 1–11 updated at the end of each battle; 31–50 persist; reset when the roster changes
-- [ ] History window showing each robot's kills, survival points and totals (the current window is a placeholder with invented Wins/Losses/Import/Export)
+- [x] History registers 1–11 updated at the end of each battle; 31–50 persist; scores and history reset when the roster changes (VB: loading a robot), kept when a station only edits a robot
+- [x] History window (`ui/history_window.rs`): battles fought, chronons in the last and all battles, and each robot's icon, kills, survival points, totals and total score, as in VB
 - [ ] Tournament runner: duels and group rounds, N times each; classes (Mortal, Titan, Little League, Team, Australian Rules, Custom, Winners' Circle); hardware point limit; Allow Drones/Lasers/Nearest/Move and Shoot/−200 Energy; results file; optional log
 - [ ] Team tournaments
 - [ ] Test Robot harness (one robot against chosen opponents; duels and group rounds; results file)

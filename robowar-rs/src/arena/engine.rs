@@ -149,6 +149,37 @@ impl std::fmt::Display for Death {
     }
 }
 
+/// A robot's score and HISTORY (see `Arena::records`).
+#[derive(Debug, Clone)]
+pub struct Record {
+    score: i32,
+    history: [i32; HISTORY_SIZE + 1],
+    history_backup: [i32; HISTORY_SIZE + 1],
+}
+
+/// The History window's figures. Battles and chronons are the same for
+/// every robot, so VB took them from robot 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistorySummary {
+    /// HISTORY 1, 10 and 11.
+    pub battles: i32,
+    pub last_chronons: i32,
+    pub all_chronons: i32,
+    pub rows: Vec<HistoryRow>,
+}
+
+/// One robot's line: kills and survival points in the last battle and in
+/// all of them (HISTORY 2–5), and its total score.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRow {
+    pub name: String,
+    pub kills: i32,
+    pub total_kills: i32,
+    pub survival: i32,
+    pub total_survival: i32,
+    pub score: i32,
+}
+
 /// A robot's crash: what went wrong, and when. RoboWar 5 shows this in its
 /// "Bug Alert" box (`ShowErrorMessage`) and marks the robot "Buggy - Time: n".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -815,6 +846,51 @@ impl Arena {
             r.score = 0;
             r.history = [0; HISTORY_SIZE + 1];
             r.history_backup = r.history;
+        }
+    }
+
+    /// Each robot's score and HISTORY, to carry into a rebuilt arena when
+    /// only the robots' code, hardware, icons or sounds changed (VB clears
+    /// them only when a robot is loaded).
+    pub fn records(&self) -> Vec<Record> {
+        self.robots
+            .iter()
+            .map(|r| Record {
+                score: r.score,
+                history: r.history,
+                history_backup: r.history_backup,
+            })
+            .collect()
+    }
+
+    /// Puts back what `records` took, robot by robot.
+    pub fn restore_records(&mut self, records: Vec<Record>) {
+        for (r, record) in self.robots.iter_mut().zip(records) {
+            r.score = record.score;
+            r.history = record.history;
+            r.history_backup = record.history_backup;
+        }
+    }
+
+    /// What the History window shows (VB's `History_Click`).
+    pub fn history_summary(&self) -> HistorySummary {
+        let h = |i: usize| self.robots.first().map_or(0, |r| r.history[i]);
+        HistorySummary {
+            battles: h(1),
+            last_chronons: h(10),
+            all_chronons: h(11),
+            rows: self
+                .robots
+                .iter()
+                .map(|r| HistoryRow {
+                    name: r.name.clone(),
+                    kills: r.history[2],
+                    total_kills: r.history[3],
+                    survival: r.history[4],
+                    total_survival: r.history[5],
+                    score: r.score,
+                })
+                .collect(),
         }
     }
 
@@ -2425,6 +2501,55 @@ mod tests {
         assert_eq!(arena.robots[0].score, 2);
         arena.reset_history();
         assert_eq!((arena.robots[0].score, arena.robots[0].history[1]), (0, 0));
+    }
+
+    #[test]
+    fn the_history_summary_shows_the_last_battle_and_totals() {
+        let mut arena = sample_arena(3);
+        assert_eq!(arena.history_summary().battles, 0);
+        for seed in [3, 4] {
+            arena.start_with_seed(seed);
+            while arena.running {
+                arena.step();
+            }
+        }
+        let s = arena.history_summary();
+        assert_eq!(s.battles, 2);
+        assert_eq!(s.last_chronons, arena.chronon);
+        assert!(s.all_chronons > s.last_chronons);
+        assert_eq!(s.rows.len(), 4);
+        for (row, r) in s.rows.iter().zip(&arena.robots) {
+            assert_eq!(row.name, r.name);
+            assert_eq!(row.score, r.score);
+            // Each battle's score is its survival points plus its kills.
+            assert_eq!(row.score, row.total_survival + row.total_kills);
+            assert!(row.total_survival >= row.survival);
+        }
+    }
+
+    #[test]
+    fn records_carry_scores_and_history_into_a_rebuilt_arena() {
+        let mut arena = sample_arena(3);
+        while arena.running {
+            arena.step();
+        }
+        let before = arena.history_summary();
+        let mut rebuilt = Arena::new();
+        for r in &arena.robots {
+            rebuilt.add_robot(&Robot {
+                name: r.name.clone(),
+                code: r.vm.code.clone(),
+                hardware: r.hardware.clone(),
+                ..Robot::default()
+            });
+        }
+        rebuilt.restore_records(arena.records());
+        assert_eq!(rebuilt.history_summary(), before);
+        rebuilt.start_with_seed(9);
+        assert_eq!(
+            rebuilt.robots[0].registers.history[1],
+            arena.robots[0].history[1]
+        );
     }
 
     #[test]

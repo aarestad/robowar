@@ -21,6 +21,7 @@ use crate::ui::debugger::{self, DebuggerWindow};
 use crate::ui::dialogs;
 use crate::ui::drafting_board::create_drafting_board;
 use crate::ui::hardware::create_hardware_window;
+use crate::ui::history_window::create_history_window;
 use crate::ui::icon_factory::create_icon_factory;
 use crate::ui::recording_studio::create_recording_studio;
 use crate::ui::stations::{self, Station, Switch};
@@ -280,6 +281,7 @@ struct View {
     hardware_btn: gtk::Button,
     icons_btn: gtk::Button,
     sounds_btn: gtk::Button,
+    history_btn: gtk::Button,
     file: FileActions,
     debug: DebugActions,
     /// The View menu's actions (F1–F5).
@@ -449,6 +451,8 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         .build();
     file_btn.set_menu_model(Some(&file_menu));
     let options_btn = gtk::MenuButton::builder().label("Options").build();
+    let history_btn = gtk::Button::with_label("History");
+    history_btn.set_tooltip_text(Some("Show History: kills and survival points so far"));
     let reset_history_btn = gtk::Button::with_label("Reset History");
     let tutorial_btn = gtk::Button::with_label("Tutorial");
     let hardware_btn = gtk::Button::with_label("Hardware");
@@ -465,6 +469,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         repeat_check.upcast_ref(),
         speed_drop.upcast_ref(),
         options_btn.upcast_ref(),
+        history_btn.upcast_ref(),
         reset_history_btn.upcast_ref(),
         tutorial_btn.upcast_ref(),
         hardware_btn.upcast_ref(),
@@ -572,6 +577,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         hardware_btn: hardware_btn.clone(),
         icons_btn: icons_btn.clone(),
         sounds_btn: sounds_btn.clone(),
+        history_btn: history_btn.clone(),
         file: file_actions,
         debug: debug_actions,
         view_actions,
@@ -681,6 +687,33 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
             let prefs = b.prefs.clone();
             b.arena.apply_preferences(&prefs);
             b.save_preferences();
+        });
+    }
+    {
+        // VB's ^H; Cmd-H hides the app on macOS.
+        let action = gio::SimpleAction::new("show-history", None);
+        let button = history_btn.clone();
+        action.connect_activate(move |_, _| {
+            if button.is_sensitive() {
+                button.emit_clicked();
+            }
+        });
+        window.add_action(&action);
+        app.set_accels_for_action("win.show-history", &["<primary><shift>h"]);
+        history_btn.set_tooltip_text(Some(
+            "Show History: kills and survival points so far (Ctrl/Cmd+Shift+H)",
+        ));
+    }
+    {
+        let shared = shared.clone();
+        let window = window.downgrade();
+        history_btn.connect_clicked(move |_| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let b = shared.0.borrow();
+            let icons: Vec<_> = b.icons.iter().map(|set| set.get(0).cloned()).collect();
+            create_history_window(&window, &b.arena.history_summary(), &icons).present();
         });
     }
     {
@@ -847,6 +880,7 @@ fn refresh(shared: &Shared) {
     view.hardware_btn.set_sensitive(selected);
     view.icons_btn.set_sensitive(selected);
     view.sounds_btn.set_sensitive(selected);
+    view.history_btn.set_sensitive(!b.roster.entries.is_empty());
     for station in &Station::ALL[1..] {
         if let Some(action) = view
             .view_actions
@@ -1549,7 +1583,10 @@ fn open_station(shared: &Shared, station: Station) {
         let saved = {
             let mut b = done.0.borrow_mut();
             let saved = store(&mut b.roster);
+            // Only the robot changed: keep the scores and HISTORY.
+            let records = b.arena.records();
             b.rebuild_arena();
+            b.arena.restore_records(records);
             saved
         };
         if let Err(e) = saved {
