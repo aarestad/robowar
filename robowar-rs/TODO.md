@@ -4,23 +4,54 @@ This list checks `robowar-rs` against [`../FEATURES.md`](../FEATURES.md), last u
 
 ## Current state
 
-The game engine, RoboTalk VM and compiler are done and tested (about 230 unit tests). The main window runs and draws battles. The rest of the UI (stations, debugger, tournaments) is still missing or mock.
+The port is feature-complete: every item below is done, or closed on purpose (passwords, the old-format converter). 353 tests pass (`cargo test`), and the crate builds without warnings.
 
 | Area | State |
 |---|---|
-| App shell (GTK4 app, main window, toolbar) | Exists |
-| Tutorial and About windows | Exist and are reachable |
-| `.cfg` → JSON preference converter (`config/mod.rs`, `convert-cfg` CLI) | Exists; byte offsets not verified against `MainWindow.frm` (P8) |
-| `.rwr` robot loading and saving (`arena/robot.rs`) | Done; all 13 samples load and round-trip byte for byte |
+| App shell (GTK4 app, main window, toolbar, menus) | Done |
+| Tutorial and About windows | Done |
+| `.cfg` → JSON preference converter (`config/mod.rs`, `convert-cfg` CLI) | Done; reads VB's 1-based positions and sizes |
+| `.rwr` robot loading and saving (`arena/robot.rs`) | Done; every sample, Theory and tutorial robot loads, and the samples round-trip byte for byte |
 | RoboTalk VM (`arena/vm.rs`, `registers.rs`, `interrupts.rs`) | Done (P0, P1) |
-| Battle engine (`arena/engine.rs`, `sensors.rs`, `shots.rs`, `scoring.rs`, `rng.rs`) | Done (P2), with preferences applied |
-| RoboTalk compiler and decompiler (`arena/compiler.rs`) | Done (P3); sample robots compile to the code VB stored |
-| Arena UI (`ui/arena_view.rs`, main window) | Battles run and are drawn; File menu works; robots drawn with their icons and the death animation; sound and History remain (P4) |
-| Drafting Board | Opens the selected robot (modal, as in VB), compiles into the roster and saves the `.rwr`, selects the bad token, counts instructions; editing features remain (P5) |
-| Hardware Store | Done: VB's choices, points and classes, editing the selected robot and saving its `.rwr` (P5) |
-| Debugger, Tournament, Test Tourney, History, Icon, Results, file dialogs | Mock windows that **nothing opens**; none have working logic (P6, P7) |
-| Recording Studio | Doesn't exist (P5) |
-| Engine golden tests | Not written yet (Testing) |
+| Battle engine (`arena/engine.rs`, `sensors.rs`, `shots.rs`, `scoring.rs`, `rng.rs`) | Done (P2), with preferences, sounds and the tournament log |
+| RoboTalk compiler and decompiler (`arena/compiler.rs`) | Done (P3); robots compile to the code VB stored |
+| Arena UI (`ui/arena_view.rs`, `ui/main_window.rs`) | Done (P4): File, Debug and View menus, icons, death animation, sounds, History, dragging robots while debugging |
+| Drafting Board (`ui/drafting_board.rs`) | Done (P5): editing, Find, Macros, Beginners and Robot Settings menus |
+| Hardware Store (`ui/hardware.rs`) | Done (P5) |
+| Icon Factory (`ui/icon_factory.rs`, `ui/pixel_editor.rs`, `icon_edit.rs`) | Done (P5), with a pixel editor VB never had |
+| Recording Studio (`ui/recording_studio.rs`) | Done (P5) |
+| Station switching (F1–F5) | Done (P5) |
+| Debugger (`ui/debugger.rs`) | Done (P6) |
+| History, tournaments, team tournaments, Test Robot, Results, tournament log | Done (P7) |
+| Engine golden tests (`tests/golden.rs`) | Done (Testing) |
+
+### Not yet tried by hand
+
+These were checked by tests only (and, where noted in the commits, by throwaway programs driving the windows). Each needs one run in the real app:
+
+- [ ] Test Robot window
+- [ ] "Save a Log of Every Battle" in the Tournament and Test Robot windows
+- [ ] Dragging robots in the arena while debugging
+- [ ] The Icon Factory's pixel editor
+- [ ] The F1–F5 keys themselves (the View menu actions were tested)
+- [ ] Battle sounds, heard in the running app
+
+### Beyond RoboWar 5 (optional)
+
+The tutorial describes these, but VB never had them (see `FEATURES.md`):
+
+- [ ] A "No Negative Energy" checkbox for each robot (VB has only the global "Allow less than −200 Energy")
+- [ ] Last-modified dates for each station
+- [ ] Recording sounds from a microphone
+- [ ] Sound compression settings and a 40 KB limit per sound
+- [ ] Rotating and scrolling in the pixel editor (flipping is done)
+
+### Housekeeping (optional)
+
+- [x] README (`README.md`)
+- [ ] CI running `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test`
+- [ ] A macOS app bundle, so RoboWar starts without `cargo run`
+- [ ] The old `chunks_exact` clippy warning in `arena/robot.rs`
 
 ---
 
