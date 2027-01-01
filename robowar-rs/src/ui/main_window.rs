@@ -1,7 +1,7 @@
 //! The main window: the arena, the robot roster and the battle controls
 //! (RoboWar 5's `MainWindow.frm`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -609,6 +609,7 @@ pub fn create_main_window(app: &gtk::Application) -> gtk::ApplicationWindow {
             }
         });
     }
+    connect_robot_dragging(&shared);
 
     // ---- Controls ----
     {
@@ -1377,6 +1378,90 @@ fn connect_file_actions(shared: &Shared, window: &gtk::ApplicationWindow) {
 }
 
 /// Opens the debugger if a robot is being debugged, and shows its state.
+/// The robot under `(x, y)` in the arena view that may be dragged: while
+/// a battle is stopped part-way, halted or held by the debugger. (RoboWar
+/// 5 let you drag robots at any time, even while the battle ran.)
+fn draggable_robot(shared: &Shared, x: f64, y: f64) -> Option<usize> {
+    let b = shared.0.borrow();
+    if b.playing || !b.arena.running {
+        return None;
+    }
+    let area = &shared.1.area;
+    let (ax, ay) = arena_view::to_arena(area.width(), area.height(), x, y);
+    b.arena.robot_at(ax, ay)
+}
+
+/// Dragging robots in the arena (VB's `Arena_MouseDown` and
+/// `Arena_MouseUp`), to set up situations while debugging. The robot
+/// follows the pointer, and the debugger, if open, shows its new position
+/// when it is put down.
+fn connect_robot_dragging(shared: &Shared) {
+    let area = shared.1.area.clone();
+    let dragging: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+    let drag = gtk::GestureDrag::new();
+    {
+        let (shared, dragging) = (shared.clone(), dragging.clone());
+        drag.connect_drag_begin(move |gesture, x, y| match draggable_robot(&shared, x, y) {
+            Some(robot) => {
+                dragging.set(Some(robot));
+                shared.1.area.set_cursor_from_name(Some("grabbing"));
+            }
+            None => {
+                gesture.set_state(gtk::EventSequenceState::Denied);
+            }
+        });
+    }
+    let put = {
+        let (shared, dragging) = (shared.clone(), dragging.clone());
+        move |gesture: &gtk::GestureDrag, dx: f64, dy: f64| {
+            let (Some(robot), Some((x, y))) = (dragging.get(), gesture.start_point()) else {
+                return;
+            };
+            let area = &shared.1.area;
+            let (ax, ay) = arena_view::to_arena(area.width(), area.height(), x + dx, y + dy);
+            if shared
+                .0
+                .borrow_mut()
+                .arena
+                .move_robot(robot, ax.round() as i32, ay.round() as i32)
+            {
+                area.queue_draw();
+            }
+        }
+    };
+    {
+        let put = put.clone();
+        drag.connect_drag_update(move |g, dx, dy| put(g, dx, dy));
+    }
+    {
+        let (shared, dragging) = (shared.clone(), dragging.clone());
+        drag.connect_drag_end(move |g, dx, dy| {
+            if dragging.get().is_none() {
+                return;
+            }
+            put(g, dx, dy);
+            dragging.set(None);
+            shared.1.area.set_cursor_from_name(Some("grab"));
+            // The debugger shows the robot's new x and y.
+            show_debugger(&shared);
+        });
+    }
+    area.add_controller(drag);
+    // A hand over robots that can be picked up.
+    let motion = gtk::EventControllerMotion::new();
+    {
+        let (shared, dragging) = (shared.clone(), dragging.clone());
+        motion.connect_motion(move |_, x, y| {
+            if dragging.get().is_some() {
+                return;
+            }
+            let over = draggable_robot(&shared, x, y).is_some();
+            shared.1.area.set_cursor_from_name(over.then_some("grab"));
+        });
+    }
+    area.add_controller(motion);
+}
+
 fn show_debugger(shared: &Shared) {
     let (battle, view) = shared;
     let Some(debugging) = battle.borrow().arena.debug else {

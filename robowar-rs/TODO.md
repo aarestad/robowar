@@ -139,7 +139,7 @@ The game engine, RoboTalk VM and compiler are done and tested (about 230 unit te
 - [x] Show History (History button, Cmd/Ctrl+Shift+H; VB's ^H)
 - [x] Sound on/off (Options ▸ Sounds, saved). Auto No Sound needs nothing: VB had it commented out, and the fast speeds are always silent
 - [x] Preference toggles: 1500-chronon limit, Disallow Move and Shoot, Allow < −200 Energy, Mac scoring; saved to the user config folder through `config::save_preferences`
-- [ ] Drag robots while debugging
+- [x] Drag robots while debugging (VB's `Arena_MouseDown`/`MouseUp`): a robot within 10 pixels of the pointer can be picked up while the battle is halted part-way or held by the debugger, and follows the pointer (kept inside the arena, turret and all); the debugger then shows its new x and y. VB allowed dragging even while the battle ran; not here
 - [x] Death animation: the last icon's quarters fly apart for 17 chronons from where the robot died (`DeathAnimation`)
 - [x] Death sounds (the robot's own sound 0, else `Death.wav`)
 

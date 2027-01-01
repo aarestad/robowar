@@ -152,6 +152,17 @@ pub fn draw_thumbnail(cr: &cairo::Context, icon: &cairo::ImageSurface, width: i3
 
 /// Draws the arena into a `width` × `height` area, scaled to fit. `icons`
 /// holds each robot's icons, in arena order.
+/// The arena point under (`x`, `y`) in a `width` by `height` view drawn by
+/// `draw` (which centres the arena and scales it to fit).
+pub fn to_arena(width: i32, height: i32, x: f64, y: f64) -> (f64, f64) {
+    let size = f64::from(width.min(height)).max(1.0);
+    let scale = size / ARENA_SIZE;
+    (
+        (x - (f64::from(width) - size) / 2.0) / scale,
+        (y - (f64::from(height) - size) / 2.0) / scale,
+    )
+}
+
 pub fn draw(cr: &cairo::Context, arena: &Arena, icons: &[RobotIcons], width: i32, height: i32) {
     let size = f64::from(width.min(height));
     let scale = size / ARENA_SIZE;
@@ -306,5 +317,19 @@ fn draw_disc(cr: &cairo::Context, i: usize, x: f64, y: f64, shield: bool) {
             y + ext.height() / 2.0,
         );
         let _ = cr.show_text(&label);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_points_map_back_to_the_arena() {
+        // A square view: just the scale.
+        assert_eq!(to_arena(600, 600, 300.0, 150.0), (150.0, 75.0));
+        // A wide view centres the arena, leaving 100 pixels each side.
+        assert_eq!(to_arena(500, 300, 100.0, 0.0), (0.0, 0.0));
+        assert_eq!(to_arena(500, 300, 400.0, 300.0), (300.0, 300.0));
     }
 }

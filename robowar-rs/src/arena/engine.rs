@@ -834,6 +834,37 @@ impl Arena {
 
     /// Starts a battle: places the robots and resets their state. The same
     /// seed gives the same battle.
+    /// Picks robot `i` up and puts it down at (`x`, `y`), kept inside the
+    /// arena, as RoboWar 5 let you drag robots while debugging. Its turret
+    /// moves with it. Returns whether it moved (a dead robot can't).
+    pub fn move_robot(&mut self, i: usize, x: i32, y: i32) -> bool {
+        let Some(robot) = self.robots.get_mut(i).filter(|r| r.alive) else {
+            return false;
+        };
+        let r = &mut robot.registers;
+        let (x, y) = (x.clamp(0, ARENA_MAX), y.clamp(0, ARENA_MAX));
+        r.turret_x += x - r.x;
+        r.turret_y += y - r.y;
+        (r.x, r.y) = (x, y);
+        true
+    }
+
+    /// The living robot whose centre is within 10 pixels of (`x`, `y`), if
+    /// any: the one a click there picks up (VB's `Arena_MouseDown`; the
+    /// last such robot wins, as in VB).
+    pub fn robot_at(&self, x: f64, y: f64) -> Option<usize> {
+        self.robots
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, r)| r.alive)
+            .find(|(_, r)| {
+                let (dx, dy) = (x - f64::from(r.registers.x), y - f64::from(r.registers.y));
+                dx * dx + dy * dy < 100.0
+            })
+            .map(|(i, _)| i)
+    }
+
     pub fn start_with_seed(&mut self, seed: u32) {
         self.log.clear();
         self.seed = seed;
@@ -2808,6 +2839,43 @@ mod tests {
         }
         assert_eq!(last, Some(Pause::Crashed));
         assert!(arena.robots[0].bug().is_some());
+    }
+
+    #[test]
+    fn robots_can_be_picked_up_and_moved() {
+        let mut arena = sample_arena(5);
+        arena.step();
+        let (x, y) = (arena.robots[1].registers.x, arena.robots[1].registers.y);
+        let turret = (
+            arena.robots[1].registers.turret_x,
+            arena.robots[1].registers.turret_y,
+        );
+        assert_eq!(
+            arena.robot_at(f64::from(x) + 6.0, f64::from(y) - 6.0),
+            Some(1)
+        );
+        // 10 pixels or more away is a miss.
+        assert_ne!(arena.robot_at(f64::from(x) + 10.0, f64::from(y)), Some(1));
+        assert_eq!(arena.robot_at(-50.0, -50.0), None);
+        assert!(arena.move_robot(1, 150, 40));
+        let r = &arena.robots[1].registers;
+        assert_eq!((r.x, r.y), (150, 40));
+        assert_eq!(
+            (r.turret_x, r.turret_y),
+            (turret.0 + 150 - x, turret.1 + 40 - y)
+        );
+        // Kept inside the arena.
+        assert!(arena.move_robot(1, -30, 900));
+        let r = &arena.robots[1].registers;
+        assert_eq!((r.x, r.y), (0, ARENA_MAX));
+        // The battle goes on from there.
+        arena.step();
+        assert!(arena.running || arena.chronon > 1);
+        // Dead robots stay put, and can't be picked up.
+        arena.robots[2].alive = false;
+        let (x2, y2) = (arena.robots[2].registers.x, arena.robots[2].registers.y);
+        assert!(!arena.move_robot(2, 100, 100));
+        assert_ne!(arena.robot_at(f64::from(x2), f64::from(y2)), Some(2));
     }
 
     #[test]
